@@ -1,10 +1,10 @@
-# Windows ConnectRPC Bridge (`bridge/`)
+# Cross-Platform ConnectRPC Bridge (`bridge/`)
 
-Lightweight Node.js/TypeScript daemon running on your Windows desktop that auto-discovers Antigravity's local Language Server (`language_server*.exe` / `agy.exe`), translates ConnectRPC calls into a clean stateful REST + WebSocket API, and pairs with the Android app via QR code.
+Lightweight Node.js/TypeScript daemon running on your **Windows, macOS, or Linux** desktop that auto-discovers Antigravity's local Language Server (via `~/.gemini/antigravity/daemon/*.json` or OS process + socket inspection), translates ConnectRPC calls into a clean stateful REST + WebSocket API, and pairs with the Android app via QR code.
 
 ## Commands
 
-```powershell
+```bash
 # 1. Install dependencies (Node.js 20+)
 npm install
 
@@ -14,18 +14,17 @@ npm run probe
 # 3. Sync latest signed Android APK release from GitHub (optional, also triggerable from phone)
 npm run update:sync
 
-# 4. Start bridge daemon (watch mode)
-npm run dev
-
-# Or compile & run production build:
+# 4. Build and run production bridge daemon:
 npm run build
 npm run start:prod
+
+# Or start in watch mode for development:
+npm run dev
 ```
 
-For a zero-dependency quick check before installing Node.js:
-```powershell
-.\scripts\probe.ps1
-```
+For zero-dependency quick checks before installing Node.js:
+- **Windows (PowerShell):** `.\scripts\probe.ps1`
+- **macOS / Linux (Bash):** `./scripts/probe.sh`
 
 ## Environment Variables (Optional Overrides)
 
@@ -35,7 +34,8 @@ For a zero-dependency quick check before installing Node.js:
 | `BRIDGE_HOST` | `0.0.0.0` | Bind interface |
 | `BRIDGE_PUBLIC_HOST` | Auto-detected (prefers Tailscale `100.x.x.x`, then LAN IP) | Host embedded in pairing QR code |
 | `BRIDGE_TOKEN` | Auto-generated in `.bridge-secret.json` | Bearer token required by Android app |
-| `GITHUB_REPO` | Auto-detected from `git remote` | Repo used by `POST /api/update/sync` (`gh release download`) |
+| `GITHUB_REPO` | Auto-detected from `git remote` (fallback: `DanFLewis/antigravity-remote`) | Repo used by `POST /api/update/sync` (HTTPS Releases + `gh` CLI fallback) |
+| `LS_DAEMON_DIR` | `~/.gemini/antigravity/daemon` | Override Antigravity 2.x daemon discovery directory |
 | `LS_PORT` | Auto-discovered | Manual override for Antigravity Language Server port |
 | `LS_CSRF_TOKEN` | Auto-discovered | Manual override for `--csrf_token` |
 | `LS_PROTOCOL` | `https` then `http` | Force `https` or `http` for local LS |
@@ -47,14 +47,17 @@ All `/api/*` and `/ws` endpoints require `Authorization: Bearer <token>` (or `?t
 
 - `GET /health` — Unauthenticated liveness probe
 - `GET /api/status` — Bridge & discovered Language Server status
-- `POST /api/rediscover` — Force immediate Windows LS re-discovery
+- `POST /api/rediscover` — Force immediate Language Server re-discovery
 - `GET /api/update` — Return staged APK version metadata (`bridge/updates/update-manifest.json`)
-- `POST /api/update/sync` — Pull the latest signed GitHub Release APK into `bridge/updates/` via `gh`
+- `POST /api/update/sync` — Pull the latest signed GitHub Release APK into `bridge/updates/` via direct HTTPS (with `gh` CLI fallback)
 - `GET /api/update/apk` — Stream staged `antigravity-remote.apk` with `Content-Length` and `X-APK-SHA256`
-- `GET /api/conversations` — List all Antigravity GUI conversations
+- `GET /api/models` — List available Antigravity models & remaining quota metadata
+- `GET /api/permissions` / `POST /api/permissions` — Read/update desktop agent permission preset mode
+- `GET /api/context` — Enumerate attachable workspace files, skills, rules, workflows, and conversations
+- `GET /api/conversations` — List all Antigravity GUI conversations (hides archived & internal subagent chats by default)
 - `POST /api/conversations` — Start a new conversation (`{ workspaceUri? }`)
 - `GET /api/conversations/:id` — Fetch normalized trajectory + pending approval
-- `POST /api/conversations/:id/messages` — Send a prompt (`{ text }`)
+- `POST /api/conversations/:id/messages` — Send a prompt (`{ text, model?, media?, contextItems? }`)
 - `POST /api/conversations/:id/approve` — Approve/deny interaction (`{ stepIndex, approved, kind? }`)
 - `POST /api/conversations/:id/cancel` — Cancel active generation
 - `WS /ws?token=<token>&sinceSeq=<seq>` — Real-time events + missed-event replay

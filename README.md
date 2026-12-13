@@ -1,6 +1,8 @@
-# Antigravity Remote (Windows ConnectRPC Bridge + Native Android App)
+# Antigravity Remote (Cross-Platform ConnectRPC Bridge + Native Android App)
 
-A mobile-first native Android companion app and lightweight Windows bridge daemon that connects directly to your running **Windows Antigravity Desktop** Language Server over **ConnectRPC**—giving you two-way sync with your live desktop GUI chats without the mobile browser layout issues or locked/frozen web sessions.
+A mobile-first native Android companion app and lightweight desktop bridge daemon (Windows, macOS, and Linux) that connects directly to your running **Antigravity Desktop** Language Server over **ConnectRPC**—giving you two-way sync with your live desktop GUI chats, model selection, context attachments, and permission approvals without mobile browser layout issues or locked web sessions.
+
+> **Unofficial Companion Notice:** This project is an independent, unofficial community tool and is not affiliated with or endorsed by Google. It communicates with Antigravity Desktop's local ConnectRPC Language Server endpoints (`exa.language_server_pb.LanguageServerService`), which are internal and may change across Antigravity updates.
 
 ## Architecture
 
@@ -9,44 +11,52 @@ A mobile-first native Android companion app and lightweight Windows bridge daemo
         │  WebSocket (live updates) + REST (full state resync on unlock/resume)
         │  Bearer token auth (QR pairing) over Tailscale or LAN
         ▼
-[Windows Bridge Daemon — Node.js / TypeScript]
-        │  Auto-discovers LS PID, --csrf_token, and listening port via CIM/TCP
+[Desktop Bridge Daemon — Node.js / TypeScript (Windows, macOS, Linux)]
+        │  Auto-discovers daemon JSON / LS PID, CSRF token, and listening port
         │  Self-heals on LS restarts, caches trajectory state, fires alerts
         ▼
-[Antigravity Windows Language Server (localhost)]  ◄──►  [Antigravity Windows GUI]
+[Antigravity Language Server (localhost)]  ◄──►  [Antigravity Desktop GUI]
 ```
 
 ### Why this avoids frozen/locked sessions
 - **Stateful desktop bridge:** The bridge maintains the active trajectory cache and a monotonic event sequence (`seq`). If Android kills the background socket or you switch Wi-Fi ↔ 5G, the Android app reconnects and cleanly resyncs the latest snapshot instead of getting stuck on a stale stream.
-- **Auto-healing LS discovery:** If Windows `language_server*.exe` restarts on a new ephemeral port or CSRF token, the bridge automatically re-discovers it.
-- **Mobile-first native UI:** Jetpack Compose UI with proper keyboard insets (`imePadding`), collapsible thinking/tool/diff cards, sticky **Approve / Deny** bars, and native Android notifications.
+- **Auto-healing LS discovery:** Reads Antigravity 2.x daemon discovery files (`~/.gemini/antigravity/daemon/*.json`) or falls back to OS process + TCP socket inspection (`Get-CimInstance` + `Get-NetTCPConnection` on Windows; `ps` + `lsof`/`ss` on macOS and Linux) so restarts on new ephemeral ports or CSRF tokens heal automatically.
+- **Mobile-first native UI:** Jetpack Compose UI with Markdown rendering, proper keyboard insets (`imePadding`), grouped Thinking / Command / Read / Edited collapsible traces, full context attachments (`+` files, images, workspace items, skills, rules, workflows, chats), model/permission controls, sticky **Approve / Deny** bars, and native Android notifications.
 
 ## Repository Layout
 
-- [`bridge/`](bridge/README.md) — Windows Node.js/TypeScript ConnectRPC auto-discovery, built-in schema probe, and HTTP/WebSocket bridge daemon.
-- [`android/`](android/README.md) — Native Kotlin + Jetpack Compose Android client with QR pairing, pull-to-refresh resync, and approval notifications.
-- [`.github/workflows/build-android.yml`](.github/workflows/build-android.yml) — Optional GitHub Actions workflow to compile a downloadable debug `.apk` automatically.
+- [`bridge/`](bridge/README.md) — Cross-platform Node.js/TypeScript ConnectRPC auto-discovery, built-in schema probe, and HTTP/WebSocket bridge daemon.
+- [`android/`](android/README.md) — Native Kotlin + Jetpack Compose Android client with QR pairing, pull-to-refresh resync, approval notifications, and in-app APK self-updater.
+- [`.github/workflows/build-android.yml`](.github/workflows/build-android.yml) — GitHub Actions workflow that builds signed release APKs and publishes GitHub Releases (`antigravity-remote.apk` + `update-manifest.json`).
 
 ## Quickstart
 
-### 1. Probe your Windows Antigravity Desktop instance
-Make sure **Antigravity** is running on your Windows PC, then run the built-in probe:
+### 1. Probe your Antigravity Desktop instance
+Make sure **Antigravity Desktop** is running on your computer, then run the built-in probe:
 
 ```powershell
-# Zero-dependency PowerShell quick check:
+# Windows zero-dependency quick check:
 .\bridge\scripts\probe.ps1
+```
 
-# Or full Node.js ConnectRPC schema probe (recommended):
+```bash
+# macOS / Linux zero-dependency quick check:
+./bridge/scripts/probe.sh
+
+# Or full Node.js ConnectRPC schema probe on any OS (recommended):
 cd bridge
 npm install
 npm run probe
 ```
 
-`npm run probe` discovers the running Language Server PID, CSRF token, and port, tests `GetAllCascadeTrajectories` and `GetCascadeTrajectory`, and writes a **token-redacted** `bridge/probe-report.json`. If your Antigravity build uses slightly different RPC field names, inspect (or share) `probe-report.json` to tune `bridge/src/normalizer.ts`.
+`npm run probe` discovers the running Language Server PID, CSRF token, and port, tests `GetAllCascadeTrajectories` and `GetCascadeTrajectory`, and writes a **token-redacted** `bridge/probe-report.json`.
 
-### 2. Start the Windows Bridge
-```powershell
+### 2. Start the Desktop Bridge
+```bash
 cd bridge
+npm run build
+npm run start:prod
+# Or for development with tsx watch:
 npm run dev
 ```
 
@@ -54,11 +64,11 @@ The bridge prints:
 - Its detected Tailscale / LAN URL (default port `4780`)
 - A scannable **QR code** containing your URL and generated bearer token
 
-> **Recommended networking:** Install [Tailscale](https://tailscale.com) on both your Windows PC and Android phone so the connection is WireGuard-encrypted end-to-end with zero router port forwarding.
+> **Recommended networking:** Install [Tailscale](https://tailscale.com) on both your desktop and Android phone so the connection is WireGuard-encrypted end-to-end with zero router port forwarding.
 
-### 3. Build & Install the Android App
-- **Option A (Android Studio):** Open the `android/` directory in Android Studio and click **Run** to install on your phone.
-- **Option B (GitHub Actions — no local Android SDK needed):** Push this repo to GitHub and download the built `app-debug.apk` from the **Build Android APK** workflow artifact.
-- **Option C (Gradle CLI):** Run `./gradlew assembleDebug` inside `android/` and install `android/app/build/outputs/apk/debug/app-debug.apk`.
+### 3. Install the Android App
+- **Option A (GitHub Releases — fastest):** Download the signed `antigravity-remote.apk` directly from this repository's [**Releases**](../../releases/latest) page and install it on your phone. Future updates can be installed in-place via the top-bar **Update** icon inside the app.
+- **Option B (Android Studio):** Open the `android/` directory in Android Studio and click **Run** to install on your phone.
+- **Option C (Gradle CLI):** Run `gradle assembleDebug` (or `./gradlew assembleDebug`) inside `android/` and install `android/app/build/outputs/apk/debug/app-debug.apk`.
 
 Open **Antigravity Remote** on Android, tap **Scan Pairing QR** (or paste your bridge URL + token), and start driving your desktop chats natively.
