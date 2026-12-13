@@ -28,7 +28,9 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
@@ -40,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -86,6 +89,7 @@ fun ConversationListScreen(
     onUnpair: () -> Unit
 ) {
     var showPermissionSheet by remember { mutableStateOf(false) }
+    var showUnpairConfirm by remember { mutableStateOf(false) }
     val archivedCount = conversations.count { it.archived }
     val visibleConversations = if (showArchived) {
         conversations
@@ -164,7 +168,7 @@ fun ConversationListScreen(
                         IconButton(onClick = onRefresh) {
                             Icon(Icons.Default.Refresh, contentDescription = "Resync")
                         }
-                        IconButton(onClick = onUnpair) {
+                        IconButton(onClick = { showUnpairConfirm = true }) {
                             Icon(Icons.Default.LinkOff, contentDescription = "Unpair")
                         }
                     }
@@ -281,6 +285,37 @@ fun ConversationListScreen(
                 showPermissionSheet = false
             },
             onDismiss = { showPermissionSheet = false }
+        )
+    }
+
+    if (showUnpairConfirm) {
+        AlertDialog(
+            onDismissRequest = { showUnpairConfirm = false },
+            title = { Text("Disconnect from bridge?") },
+            text = {
+                Text(
+                    "This will unpair from $hostName. You will need to scan the pairing QR code or re-enter your token to reconnect."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUnpairConfirm = false
+                        onUnpair()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Disconnect")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnpairConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 }
