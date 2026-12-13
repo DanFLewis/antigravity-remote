@@ -36,6 +36,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _actionError = MutableStateFlow<String?>(null)
     val actionError: StateFlow<String?> = _actionError.asStateFlow()
 
+    private val _showArchived = MutableStateFlow(false)
+    val showArchived: StateFlow<Boolean> = _showArchived.asStateFlow()
+
     val socketState: StateFlow<SocketConnectionState> = bridge.socketState
     val bridgeStatus: StateFlow<BridgeStatus?> = bridge.bridgeStatus
     val conversations: StateFlow<List<ConversationSummary>> = bridge.conversations
@@ -181,6 +184,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearActionError() {
         _actionError.value = null
         bridge.clearError()
+    }
+
+    fun toggleShowArchived() {
+        _showArchived.value = !_showArchived.value
     }
 
     override fun onCleared() {

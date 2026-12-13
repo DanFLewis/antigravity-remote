@@ -43,6 +43,8 @@ export interface ConversationSummary {
   stepCount: number;
   updatedAt?: string;
   hasPendingApproval: boolean;
+  archived?: boolean;
+  pinned?: boolean;
   lastMessagePreview?: string;
 }
 

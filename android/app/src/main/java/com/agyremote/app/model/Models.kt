@@ -68,6 +68,8 @@ data class ConversationSummary(
     val stepCount: Int = 0,
     val updatedAt: String? = null,
     val hasPendingApproval: Boolean = false,
+    val archived: Boolean = false,
+    val pinned: Boolean = false,
     val lastMessagePreview: String? = null
 )
 

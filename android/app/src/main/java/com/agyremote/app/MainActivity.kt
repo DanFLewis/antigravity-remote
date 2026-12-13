@@ -47,6 +47,7 @@ class MainActivity : ComponentActivity() {
                 val isSending by viewModel.isSending.collectAsState()
                 val actionError by viewModel.actionError.collectAsState()
                 val connectionError by viewModel.connectionError.collectAsState()
+                val showArchived by viewModel.showArchived.collectAsState()
 
                 val combinedError = actionError ?: connectionError
 
@@ -60,10 +61,12 @@ class MainActivity : ComponentActivity() {
                         socketState = socketState,
                         bridgeStatus = bridgeStatus,
                         conversations = conversations,
+                        showArchived = showArchived,
                         isRefreshing = isRefreshing,
                         errorText = combinedError,
                         onSelectConversation = { id -> viewModel.selectConversation(id) },
                         onCreateConversation = { viewModel.createNewConversation() },
+                        onToggleShowArchived = { viewModel.toggleShowArchived() },
                         onRefresh = { viewModel.refreshNow() },
                         onRediscover = { viewModel.rediscoverLanguageServer() },
                         onUnpair = { viewModel.unpair() }

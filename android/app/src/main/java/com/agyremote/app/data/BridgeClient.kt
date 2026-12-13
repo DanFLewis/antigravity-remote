@@ -34,6 +34,7 @@ import okhttp3.WebSocketListener
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 
 enum class SocketConnectionState {
@@ -54,14 +55,20 @@ class BridgeClient(private val scope: CoroutineScope) {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
-        .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+
+    private val wsClient = httpClient.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     private var pairing: PairingPayload? = null
     private var webSocket: WebSocket? = null
+    private val connectionGen = AtomicLong(0)
     private var reconnectJob: Job? = null
+    private var disconnectBannerJob: Job? = null
     private var reconnectAttempt = 0
     private var lastSeq: Long = 0
     private var activeWatchedId: String? = null
@@ -95,21 +102,44 @@ class BridgeClient(private val scope: CoroutineScope) {
     }
 
     fun disconnectSocket() {
+        connectionGen.incrementAndGet()
         reconnectJob?.cancel()
         reconnectJob = null
-        webSocket?.close(1000, "Client disconnect")
+        clearDisconnectBanner()
+        val existing = webSocket
         webSocket = null
+        existing?.close(1000, "Client disconnect")
         _socketState.value = SocketConnectionState.DISCONNECTED
     }
 
     fun clearError() {
+        clearDisconnectBanner()
+    }
+
+    private fun clearDisconnectBanner() {
+        disconnectBannerJob?.cancel()
+        disconnectBannerJob = null
         _errorBanner.value = null
+    }
+
+    private fun scheduleDisconnectBanner(message: String) {
+        if (_errorBanner.value != null) return
+        disconnectBannerJob?.cancel()
+        disconnectBannerJob = scope.launch {
+            delay(4_000L)
+            if (_socketState.value != SocketConnectionState.CONNECTED) {
+                _errorBanner.value = message
+            }
+        }
     }
 
     fun connectSocket() {
         val cfg = pairing ?: return
+        val myGen = connectionGen.incrementAndGet()
         reconnectJob?.cancel()
-        webSocket?.cancel()
+        val previous = webSocket
+        webSocket = null
+        previous?.cancel()
 
         _socketState.value = if (reconnectAttempt == 0) {
             SocketConnectionState.CONNECTING
@@ -122,29 +152,38 @@ class BridgeClient(private val scope: CoroutineScope) {
             .replaceFirst("^https://".toRegex(), "wss://")
             .replaceFirst("^http://".toRegex(), "ws://")
         val encodedToken = URLEncoder.encode(cfg.token, "UTF-8")
-        val wsUrl = "$wsBase/ws?token=$encodedToken&sinceSeq=$lastSeq"
+        val wsUrl = "$wsBase/ws?token=$encodedToken&sinceSeq=$lastSeq&includeArchived=true"
 
         val request = Request.Builder().url(wsUrl).build()
-        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+        webSocket = wsClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (connectionGen.get() != myGen) {
+                    webSocket.cancel()
+                    return
+                }
                 reconnectAttempt = 0
                 _socketState.value = SocketConnectionState.CONNECTED
-                _errorBanner.value = null
-                activeWatchedId?.let { sendWatchCommand(it) }
-                // Always pull a fresh snapshot on open so a dead stream can never leave stale UI
-                scope.launch { resyncActiveState() }
+                clearDisconnectBanner()
+                activeWatchedId?.let { id ->
+                    sendWatchCommand(id)
+                    scope.launch { runCatching { fetchTrajectory(id) } }
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (connectionGen.get() != myGen) return
                 handleSocketMessage(text)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (connectionGen.get() != myGen) return
                 webSocket.close(1000, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (connectionGen.get() != myGen) return
                 if (code != 1000) {
+                    scheduleDisconnectBanner("Socket closed (code $code)")
                     scheduleReconnect()
                 } else {
                     _socketState.value = SocketConnectionState.DISCONNECTED
@@ -152,7 +191,8 @@ class BridgeClient(private val scope: CoroutineScope) {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                _errorBanner.value = t.message ?: "Lost connection to Windows bridge"
+                if (connectionGen.get() != myGen) return
+                scheduleDisconnectBanner(t.message ?: "Lost connection to Windows bridge")
                 scheduleReconnect()
             }
         })
@@ -264,7 +304,7 @@ class BridgeClient(private val scope: CoroutineScope) {
 
     suspend fun fetchConversations(): List<ConversationSummary> {
         val cfg = requirePairing()
-        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/conversations")
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/conversations?includeArchived=true")
         val parsed = json.decodeFromString<ConversationsResponse>(body)
         if (parsed.seq > lastSeq) lastSeq = parsed.seq
         _conversations.value = parsed.conversations
