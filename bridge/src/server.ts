@@ -259,13 +259,20 @@ wss.on('connection', (rawWs: WebSocket, _req: http.IncomingMessage, url: URL) =>
   };
   ws.send(JSON.stringify(hello));
 
-  // Replay missed events if client passed sinceSeq (skip conversations_updated since hello already sent latest)
+  // Replay missed state-sync events only when resuming from a positive seq; never replay stale alerts
   const sinceParam = url.searchParams.get('sinceSeq');
-  if (sinceParam) {
-    const missed = state.getEventsSince(Number(sinceParam));
+  const sinceSeq = sinceParam ? Number(sinceParam) : 0;
+  if (Number.isFinite(sinceSeq) && sinceSeq > 0) {
+    const missed = state.getEventsSince(sinceSeq);
     if (missed) {
       for (const ev of missed) {
-        if (ev.type === 'conversations_updated') continue;
+        if (
+          ev.type === 'conversations_updated' ||
+          ev.type === 'approval_required' ||
+          ev.type === 'turn_completed'
+        ) {
+          continue;
+        }
         ws.send(JSON.stringify(ev));
       }
     }

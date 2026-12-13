@@ -16,6 +16,84 @@ function asString(val: unknown): string | undefined {
   return typeof val === 'string' && val.length > 0 ? val : undefined;
 }
 
+function asNumber(val: unknown): number | undefined {
+  return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+}
+
+function cleanFileUri(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  let cleaned = raw.trim();
+  if (cleaned.startsWith('file:///')) {
+    cleaned = cleaned.slice('file:///'.length);
+    // Preserve POSIX leading slash if it isn't a Windows drive path like C:/
+    if (!/^[A-Za-z]:/.test(cleaned) && !cleaned.startsWith('/')) {
+      cleaned = `/${cleaned}`;
+    }
+  } else if (cleaned.startsWith('file://')) {
+    cleaned = cleaned.slice('file://'.length);
+  }
+  try {
+    cleaned = decodeURIComponent(cleaned);
+  } catch {
+    // Keep raw if percent-encoding is malformed
+  }
+  return cleaned.replace(/\\/g, '/');
+}
+
+function basename(filePath?: string): string | undefined {
+  if (!filePath) return undefined;
+  const parts = filePath.replace(/\\/g, '/').split('/').filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : filePath;
+}
+
+function formatUnifiedDiff(unifiedDiff: unknown): string {
+  if (typeof unifiedDiff === 'string') return unifiedDiff;
+  const rec = asRecord(unifiedDiff);
+  if (!rec || !Array.isArray(rec.lines)) return '';
+
+  const rawLines = rec.lines as Array<{ text?: unknown; type?: unknown }>;
+  const isChanged = (line: { type?: unknown }): boolean => {
+    const t = String(line.type ?? '').toUpperCase();
+    return Boolean(t) && !t.endsWith('UNCHANGED');
+  };
+
+  const keep = new Array<boolean>(rawLines.length).fill(false);
+  for (let i = 0; i < rawLines.length; i++) {
+    if (!isChanged(rawLines[i])) continue;
+    const start = Math.max(0, i - 2);
+    const end = Math.min(rawLines.length - 1, i + 2);
+    for (let j = start; j <= end; j++) {
+      keep[j] = true;
+    }
+  }
+
+  const out: string[] = [];
+  let prevKept = -1;
+  for (let i = 0; i < rawLines.length; i++) {
+    if (!keep[i]) continue;
+    if (prevKept !== -1 && i > prevKept + 1) {
+      out.push('...');
+    }
+    const line = rawLines[i];
+    const t = String(line.type ?? '').toUpperCase();
+    const prefix =
+      t.endsWith('INSERT') || t.endsWith('ADD') || t.endsWith('ADDED')
+        ? '+ '
+        : t.endsWith('DELETE') || t.endsWith('REMOVE') || t.endsWith('REMOVED')
+          ? '- '
+          : '  ';
+    const text = String(line.text ?? '').replace(/\r$/, '');
+    out.push(`${prefix}${text}`);
+    prevKept = i;
+    if (out.length >= 200) {
+      out.push('... (diff truncated)');
+      break;
+    }
+  }
+
+  return out.join('\n');
+}
+
 function mapStatus(rawStatus: unknown, hasPendingApproval: boolean): ConversationStatus {
   if (hasPendingApproval) return 'waiting_for_approval';
   const s = String(rawStatus ?? '').toUpperCase();
@@ -47,7 +125,8 @@ function extractPendingApproval(step: AnyRecord, index: number): PendingApproval
   const status = String(step.status ?? '').toUpperCase();
   const isWaiting =
     status.includes('WAITING') ||
-    status.includes('PENDING') ||
+    status.includes('PENDING_USER') ||
+    status.includes('AWAITING_USER') ||
     Boolean(step.requestedInteraction) ||
     Boolean(step.waitingForUser);
 
@@ -149,6 +228,7 @@ export function normalizeStep(rawStep: unknown, index: number): NormalizedStep {
   // 3. Command execution step
   const runCmd = asRecord(step.runCommand);
   if (runCmd) {
+    const taskDetails = asRecord(step.taskDetails);
     const commandLine =
       asString(runCmd.commandLine) ??
       asString(runCmd.command) ??
@@ -163,7 +243,7 @@ export function normalizeStep(rawStep: unknown, index: number): NormalizedStep {
     return {
       index,
       kind: 'command',
-      title: asString(runCmd.cwd) ? `Run command (${runCmd.cwd})` : 'Run command',
+      title: asString(taskDetails?.title) ?? (commandLine ? commandLine.slice(0, 80) : 'Run command'),
       content: commandLine,
       commandLine,
       commandOutput,
@@ -177,23 +257,38 @@ export function normalizeStep(rawStep: unknown, index: number): NormalizedStep {
   const codeAction = asRecord(step.codeAction) ?? asRecord(step.writeToFile) ?? asRecord(step.editFile);
   if (codeAction) {
     const actionSpec = asRecord(codeAction.actionSpec);
-    const filePath =
+    const specCommand = asRecord(actionSpec?.command);
+    const specFile = asRecord(specCommand?.file);
+    const actionResult = asRecord(codeAction.actionResult);
+    const resultEdit = asRecord(actionResult?.edit);
+    const editDiff = asRecord(resultEdit?.diff);
+    const diffStats = asRecord(codeAction.diffStats);
+
+    const rawPath =
+      asString(specFile?.absoluteUri) ??
+      asString(resultEdit?.absoluteUri) ??
       asString(codeAction.targetFile) ??
       asString(codeAction.filePath) ??
-      asString(actionSpec?.targetFile) ??
-      'Modified file';
+      asString(actionSpec?.targetFile);
+    const cleanedPath = cleanFileUri(rawPath) ?? rawPath;
+    const shortName = basename(cleanedPath) ?? 'Modified file';
+
     const diff =
       asString(codeAction.diff) ??
       asString(codeAction.unifiedDiff) ??
+      (formatUnifiedDiff(editDiff?.unifiedDiff) || undefined) ??
       asString(codeAction.description) ??
       '';
+
     return {
       index,
       kind: 'file_diff',
-      title: filePath,
-      filePath,
+      title: shortName,
+      filePath: cleanedPath ?? shortName,
       diff,
-      content: asString(codeAction.description) ?? `Edited ${filePath}`,
+      diffAdditions: asNumber(diffStats?.additions),
+      diffDeletions: asNumber(diffStats?.deletions),
+      content: asString(codeAction.description) ?? `Edited ${shortName}`,
       status,
       timestamp,
       pendingApproval,
@@ -202,30 +297,54 @@ export function normalizeStep(rawStep: unknown, index: number): NormalizedStep {
 
   // 5. Generic tool call fallback (viewFile, grepSearch, webSearch, mcpTool, etc.)
   const stepType = asString(step.type) ?? '';
-  const knownToolKeys = [
-    'viewFile',
-    'grepSearch',
-    'findByName',
-    'listDir',
-    'searchWeb',
-    'readUrlContent',
-    'mcpTool',
-    'browserAction',
-    'subagent',
+  const viewFile = asRecord(step.viewFile);
+  if (viewFile) {
+    const rawUri = asString(viewFile.absolutePathUri) ?? asString(viewFile.absolutePath);
+    const cleanedPath = cleanFileUri(rawUri) ?? rawUri ?? 'File';
+    const shortName = basename(cleanedPath) ?? cleanedPath;
+    const startLine = asNumber(viewFile.startLine);
+    const endLine = asNumber(viewFile.endLine);
+    const range =
+      startLine !== undefined && endLine !== undefined
+        ? ` (L${startLine}–${endLine})`
+        : endLine !== undefined
+          ? ` (L1–${endLine})`
+          : '';
+    return {
+      index,
+      kind: 'tool_call',
+      title: `Read ${shortName}`,
+      content: `${cleanedPath}${range}`,
+      status,
+      timestamp,
+      pendingApproval,
+    };
+  }
+
+  const toolLabels: Array<[string, string]> = [
+    ['grepSearch', 'Search'],
+    ['findByName', 'Find files'],
+    ['listDir', 'List directory'],
+    ['searchWeb', 'Web search'],
+    ['readUrlContent', 'Read URL'],
+    ['mcpTool', 'MCP tool'],
+    ['browserAction', 'Browser'],
+    ['subagent', 'Subagent'],
   ];
-  for (const key of knownToolKeys) {
+  for (const [key, label] of toolLabels) {
     const toolObj = asRecord(step[key]);
     if (toolObj) {
       const summary =
-        asString(toolObj.absolutePath) ??
+        cleanFileUri(asString(toolObj.absolutePathUri) ?? asString(toolObj.absolutePath)) ??
         asString(toolObj.query) ??
         asString(toolObj.url) ??
         asString(toolObj.toolName) ??
+        asString(toolObj.pattern) ??
         JSON.stringify(toolObj).slice(0, 240);
       return {
         index,
         kind: 'tool_call',
-        title: key,
+        title: label,
         content: summary,
         status,
         timestamp,

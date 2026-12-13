@@ -30,6 +30,8 @@ export interface NormalizedStep {
   commandOutput?: string;
   filePath?: string;
   diff?: string;
+  diffAdditions?: number;
+  diffDeletions?: number;
   status?: string;
   timestamp?: string;
   pendingApproval?: PendingApproval;
