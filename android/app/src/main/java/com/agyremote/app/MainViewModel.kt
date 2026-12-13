@@ -1,24 +1,38 @@
 package com.agyremote.app
 
 import android.app.Application
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Base64
+import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.agyremote.app.data.BridgeClient
 import com.agyremote.app.data.SettingsStore
 import com.agyremote.app.data.SocketConnectionState
 import com.agyremote.app.model.BridgeStatus
+import com.agyremote.app.model.ContextAttachmentPayload
+import com.agyremote.app.model.ContextCatalog
+import com.agyremote.app.model.ContextCatalogEntry
 import com.agyremote.app.model.ConversationSummary
+import com.agyremote.app.model.DraftAttachment
+import com.agyremote.app.model.MediaAttachmentPayload
+import com.agyremote.app.model.ModelOption
 import com.agyremote.app.model.NormalizedTrajectory
 import com.agyremote.app.model.PairingPayload
+import com.agyremote.app.model.PermissionSettingsState
 import com.agyremote.app.model.UpdateInfo
 import com.agyremote.app.notifications.AgentNotifier
 import com.agyremote.app.updater.AppUpdater
 import com.agyremote.app.updater.InstallLaunchResult
 import com.agyremote.app.updater.UpdateUiState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settings = SettingsStore(application)
@@ -47,11 +61,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
 
+    private val _selectedModelId = MutableStateFlow<String?>(null)
+    val selectedModelId: StateFlow<String?> = _selectedModelId.asStateFlow()
+
+    private val _contextCatalog = MutableStateFlow<ContextCatalog?>(null)
+    val contextCatalog: StateFlow<ContextCatalog?> = _contextCatalog.asStateFlow()
+
+    private val _isLoadingContext = MutableStateFlow(false)
+    val isLoadingContext: StateFlow<Boolean> = _isLoadingContext.asStateFlow()
+
+    private val _draftAttachments = MutableStateFlow<List<DraftAttachment>>(emptyList())
+    val draftAttachments: StateFlow<List<DraftAttachment>> = _draftAttachments.asStateFlow()
+
     val socketState: StateFlow<SocketConnectionState> = bridge.socketState
     val bridgeStatus: StateFlow<BridgeStatus?> = bridge.bridgeStatus
     val conversations: StateFlow<List<ConversationSummary>> = bridge.conversations
     val trajectories: StateFlow<Map<String, NormalizedTrajectory>> = bridge.trajectories
     val connectionError: StateFlow<String?> = bridge.errorBanner
+    val models: StateFlow<List<ModelOption>> = bridge.models
+    val defaultModel: StateFlow<String?> = bridge.defaultModel
+    val permissionSettings: StateFlow<PermissionSettingsState?> = bridge.permissionSettings
 
     init {
         _pairing.value?.let { saved ->
@@ -230,14 +259,187 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectModel(modelId: String?) {
+        _selectedModelId.value = modelId
+    }
+
+    fun updatePermissionPreset(preset: String) {
+        viewModelScope.launch {
+            _actionError.value = null
+            runCatching { bridge.updatePermissionPreset(preset) }
+                .onFailure { _actionError.value = it.message }
+        }
+    }
+
+    fun loadContextCatalog(conversationId: String?, query: String = "") {
+        viewModelScope.launch {
+            _isLoadingContext.value = true
+            runCatching { bridge.fetchContextCatalog(conversationId, query) }
+                .onSuccess { _contextCatalog.value = it }
+                .onFailure { _actionError.value = it.message }
+            _isLoadingContext.value = false
+        }
+    }
+
+    fun attachContextEntry(entry: ContextCatalogEntry) {
+        val draft = DraftAttachment(
+            id = UUID.randomUUID().toString(),
+            label = entry.label,
+            kind = entry.type,
+            context = ContextAttachmentPayload(
+                type = entry.type,
+                uri = entry.uri,
+                label = entry.label,
+                content = entry.content
+            )
+        )
+        _draftAttachments.value = _draftAttachments.value + draft
+    }
+
+    fun attachTextSnippet(label: String, content: String) {
+        val trimmedContent = content.trim()
+        if (trimmedContent.isEmpty()) return
+        val cleanLabel = label.trim().ifBlank { "Snippet" }
+        val draft = DraftAttachment(
+            id = UUID.randomUUID().toString(),
+            label = cleanLabel,
+            kind = "textBlock",
+            context = ContextAttachmentPayload(
+                type = "textBlock",
+                label = cleanLabel,
+                content = trimmedContent
+            )
+        )
+        _draftAttachments.value = _draftAttachments.value + draft
+    }
+
+    fun removeDraftAttachment(id: String) {
+        _draftAttachments.value = _draftAttachments.value.filterNot { it.id == id }
+    }
+
+    fun attachLocalUri(uri: Uri) {
+        viewModelScope.launch {
+            _actionError.value = null
+            runCatching { readLocalUriAsAttachment(uri) }
+                .onSuccess { draft ->
+                    _draftAttachments.value = _draftAttachments.value + draft
+                }
+                .onFailure { _actionError.value = it.message ?: "Failed to read selected file." }
+        }
+    }
+
+    private suspend fun readLocalUriAsAttachment(uri: Uri): DraftAttachment = withContext(Dispatchers.IO) {
+        val resolver = getApplication<Application>().contentResolver
+        var displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "attachment"
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                }
+            }
+        }
+
+        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw IllegalStateException("Could not open selected file.")
+
+        val maxBytes = 15 * 1024 * 1024
+        if (bytes.size > maxBytes) {
+            throw IllegalArgumentException("File \"$displayName\" exceeds 15 MB mobile upload limit.")
+        }
+
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        val rawMime = resolver.getType(uri)
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: guessCodeMime(ext)
+            ?: "application/octet-stream"
+
+        val activeModelId = _selectedModelId.value
+            ?: trajectories.value[_selectedConversationId.value]?.activeModel
+            ?: defaultModel.value
+        val activeModelObj = models.value.firstOrNull { it.id == activeModelId } ?: models.value.firstOrNull()
+        val allowedMimes = (activeModelObj?.supportedMimeTypes ?: _contextCatalog.value?.supportedMimeTypes)
+            .orEmpty()
+            .toSet()
+
+        val isSupportedBinaryMedia =
+            rawMime in allowedMimes ||
+                rawMime.startsWith("image/") ||
+                rawMime.startsWith("audio/") ||
+                rawMime.startsWith("video/") ||
+                rawMime == "application/pdf"
+
+        if (isSupportedBinaryMedia) {
+            val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            return@withContext DraftAttachment(
+                id = UUID.randomUUID().toString(),
+                label = displayName,
+                kind = if (rawMime.startsWith("image/")) "image" else "media",
+                media = MediaAttachmentPayload(
+                    mimeType = rawMime,
+                    inlineData = encoded,
+                    displayName = displayName
+                )
+            )
+        }
+
+        val isTextLike = rawMime.startsWith("text/") || ext in TEXT_CODE_EXTENSIONS
+        if (isTextLike && bytes.size <= 512 * 1024) {
+            val text = bytes.toString(Charsets.UTF_8)
+            return@withContext DraftAttachment(
+                id = UUID.randomUUID().toString(),
+                label = displayName,
+                kind = "file",
+                context = ContextAttachmentPayload(
+                    type = "textBlock",
+                    label = displayName,
+                    content = "Attached file ($displayName):\n\n$text"
+                )
+            )
+        }
+
+        throw IllegalArgumentException("Unsupported file type ($rawMime) for the selected model.")
+    }
+
+    private fun guessCodeMime(ext: String): String? = when (ext) {
+        "txt", "log", "ini", "cfg", "conf", "toml", "yaml", "yml" -> "text/plain"
+        "md", "markdown" -> "text/markdown"
+        "json" -> "application/json"
+        "csv" -> "text/csv"
+        "xml" -> "text/xml"
+        "html", "htm" -> "text/html"
+        "css" -> "text/css"
+        "js", "mjs", "cjs" -> "text/javascript"
+        "ts", "tsx" -> "text/x-typescript"
+        "py" -> "text/x-python"
+        else -> null
+    }
+
     fun sendMessage(conversationId: String, text: String) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        val drafts = _draftAttachments.value
+        if (trimmed.isEmpty() && drafts.isEmpty()) return
+
+        val mediaList = drafts.mapNotNull { it.media }
+        val contextList = drafts.mapNotNull { it.context }
+        val modelToSend = _selectedModelId.value
+
         viewModelScope.launch {
             _isSending.value = true
             _actionError.value = null
-            runCatching { bridge.sendMessage(conversationId, trimmed) }
-                .onFailure { _actionError.value = it.message }
+            runCatching {
+                bridge.sendMessage(
+                    id = conversationId,
+                    text = trimmed,
+                    model = modelToSend,
+                    media = mediaList,
+                    contextItems = contextList
+                )
+            }.onSuccess {
+                _draftAttachments.value = emptyList()
+            }.onFailure {
+                _actionError.value = it.message
+            }
             _isSending.value = false
         }
     }
@@ -272,5 +474,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         bridge.disconnectSocket()
+    }
+
+    companion object {
+        private val TEXT_CODE_EXTENSIONS = setOf(
+            "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "csv", "log",
+            "kt", "kts", "java", "ts", "tsx", "js", "jsx", "mjs", "cjs",
+            "py", "rb", "go", "rs", "c", "h", "cpp", "hpp", "cs", "sh", "ps1", "sql",
+            "gradle", "properties", "gitignore", "env"
+        )
     }
 }

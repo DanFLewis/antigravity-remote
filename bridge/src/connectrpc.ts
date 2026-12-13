@@ -1,5 +1,5 @@
 import { discoverAntigravityServer, postConnectRpc } from './discovery.js';
-import type { DiscoveredServer } from './types.js';
+import type { ContextAttachment, DiscoveredServer, MediaAttachment } from './types.js';
 
 /**
  * Self-healing ConnectRPC client for Antigravity's local LanguageServerService.
@@ -119,18 +119,111 @@ export class ConnectRpcClient {
     return this.call('StartCascade', payload);
   }
 
+  getCascadeModelConfigData(): Promise<Record<string, unknown>> {
+    return this.call('GetCascadeModelConfigData', {});
+  }
+
+  getUserStatus(): Promise<Record<string, unknown>> {
+    return this.call('GetUserStatus', {});
+  }
+
+  getPermissionSettings(): Promise<Record<string, unknown>> {
+    return this.call('GetPermissionSettings', {});
+  }
+
+  updatePermissionSettings(
+    preset: string,
+    artifactReviewMode?: string
+  ): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = { preset };
+    if (artifactReviewMode) {
+      payload.artifactReviewMode = artifactReviewMode;
+    }
+    return this.call('UpdatePermissionSettings', payload);
+  }
+
+  getAllSkills(): Promise<Record<string, unknown>> {
+    return this.call('GetAllSkills', {});
+  }
+
+  getAllRules(): Promise<Record<string, unknown>> {
+    return this.call('GetAllRules', {});
+  }
+
+  getAllWorkflows(): Promise<Record<string, unknown>> {
+    return this.call('GetAllWorkflows', {});
+  }
+
   sendUserCascadeMessage(
     cascadeId: string,
     text: string,
-    extraConfig?: Record<string, unknown>
+    options?: {
+      model?: string;
+      media?: MediaAttachment[];
+      contextItems?: ContextAttachment[];
+      extraConfig?: Record<string, unknown>;
+    }
   ): Promise<Record<string, unknown>> {
-    // Standard ConnectRPC JSON shape for SendUserCascadeMessage.
-    // If your desktop build expects different field nesting, run `npm run probe` and adjust here.
+    const items: Array<Record<string, unknown>> = [];
+
+    for (const ctx of options?.contextItems ?? []) {
+      if (ctx.type === 'file' && ctx.uri) {
+        if (typeof ctx.startLine === 'number' && typeof ctx.endLine === 'number') {
+          items.push({
+            item: {
+              fileLineRange: {
+                absoluteUri: ctx.uri,
+                startLine: ctx.startLine,
+                endLine: ctx.endLine,
+              },
+            },
+          });
+        } else {
+          items.push({ item: { file: { absoluteUri: ctx.uri } } });
+        }
+      } else if (ctx.type === 'directory' && ctx.uri) {
+        items.push({ item: { directory: { absoluteUri: ctx.uri } } });
+      } else if (ctx.content || ctx.uri) {
+        items.push({
+          item: {
+            textBlock: {
+              content: ctx.content ?? `Reference: ${ctx.uri ?? ctx.label ?? ''}`,
+              label: ctx.label,
+            },
+          },
+        });
+      }
+    }
+
+    if (text) {
+      items.push({ text });
+    }
+
     const payload: Record<string, unknown> = {
       cascadeId,
-      items: [{ text }],
-      ...(extraConfig ?? {}),
+      items,
+      ...(options?.extraConfig ?? {}),
     };
+
+    if (options?.media && options.media.length > 0) {
+      payload.media = options.media.map((m) => ({
+        mimeType: m.mimeType,
+        inlineData: m.inlineData,
+        ...(m.displayName ? { displayName: m.displayName } : {}),
+        ...(m.uri ? { uri: m.uri } : {}),
+      }));
+    }
+
+    if (options?.model) {
+      payload.cascadeConfig = {
+        plannerConfig: {
+          requestedModel: {
+            model: options.model,
+          },
+        },
+      };
+    }
+
     return this.call('SendUserCascadeMessage', payload, 30_000);
   }
 

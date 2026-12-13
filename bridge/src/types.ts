@@ -32,6 +32,7 @@ export interface NormalizedStep {
   diff?: string;
   diffAdditions?: number;
   diffDeletions?: number;
+  attachments?: string[];
   status?: string;
   timestamp?: string;
   pendingApproval?: PendingApproval;
@@ -55,6 +56,8 @@ export interface NormalizedTrajectory {
   trajectoryId?: string;
   title: string;
   workspace?: string;
+  activeModel?: string;
+  activeModelLabel?: string;
   status: ConversationStatus;
   updatedAt?: string;
   steps: NormalizedStep[];
@@ -109,4 +112,62 @@ export interface PairingPayload {
   url: string;
   token: string;
   hostName: string;
+}
+
+export interface MediaAttachment {
+  mimeType: string;
+  inlineData: string;
+  displayName?: string;
+  uri?: string;
+}
+
+export interface ContextAttachment {
+  type: 'file' | 'directory' | 'textBlock' | 'rule' | 'skill' | 'workflow' | 'conversation';
+  uri?: string;
+  label?: string;
+  content?: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  supportsImages: boolean;
+  supportedMimeTypes: string[];
+  remainingFraction?: number;
+  resetTime?: string;
+  tagTitle?: string;
+  tagDescription?: string;
+}
+
+export interface PermissionPresetOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface PermissionSettingsState {
+  globalPreset: string;
+  globalArtifactReviewMode?: string;
+  presets: PermissionPresetOption[];
+}
+
+export interface ContextCatalogEntry {
+  type: ContextAttachment['type'];
+  label: string;
+  subtitle?: string;
+  uri?: string;
+  content?: string;
+}
+
+export interface ContextCatalog {
+  workspaceRoot?: string;
+  supportedMimeTypes: string[];
+  files: ContextCatalogEntry[];
+  directories: ContextCatalogEntry[];
+  skills: ContextCatalogEntry[];
+  rules: ContextCatalogEntry[];
+  workflows: ContextCatalogEntry[];
+  conversations: ContextCatalogEntry[];
 }

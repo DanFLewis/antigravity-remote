@@ -3,13 +3,193 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import qrcode from 'qrcode-terminal';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ConnectRpcClient } from './connectrpc.js';
 import { BridgeStateManager } from './state.js';
 import { getLocalUpdateInfo, streamUpdateApk, syncUpdateFromGitHub } from './updates.js';
-import type { BridgeEvent, PairingPayload } from './types.js';
+import type {
+  BridgeEvent,
+  ContextAttachment,
+  ContextCatalog,
+  ContextCatalogEntry,
+  MediaAttachment,
+  ModelOption,
+  PairingPayload,
+  PermissionPresetOption,
+  PermissionSettingsState,
+} from './types.js';
+
+const PERMISSION_PRESETS: PermissionPresetOption[] = [
+  {
+    id: 'AGENT_PERMISSION_PRESET_REQUEST_REVIEW',
+    label: 'Request Review',
+    description: 'Ask before running commands or accessing non-workspace files.',
+  },
+  {
+    id: 'AGENT_PERMISSION_PRESET_DEFAULT',
+    label: 'Default',
+    description: 'Balanced review with standard safe read/sandbox defaults.',
+  },
+  {
+    id: 'AGENT_PERMISSION_PRESET_VETTED',
+    label: 'Vetted',
+    description: 'Auto-approve vetted/allowlisted tools and sandboxed commands.',
+  },
+  {
+    id: 'AGENT_PERMISSION_PRESET_TURBO',
+    label: 'Turbo',
+    description: 'Auto-proceed most commands and edits except blocked actions.',
+  },
+  {
+    id: 'AGENT_PERMISSION_PRESET_AUTO',
+    label: 'Auto',
+    description: 'Full auto-execution mode.',
+  },
+];
+
+const IGNORED_SCAN_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  '.gradle',
+  '.idea',
+  '.next',
+  'target',
+  'out',
+]);
+
+function fileUriToLocalPath(rawUri?: string): string | undefined {
+  if (!rawUri) return undefined;
+  let cleaned = rawUri.trim();
+  if (cleaned.startsWith('file:///')) {
+    cleaned = cleaned.slice('file:///'.length);
+    if (!/^[A-Za-z]:/.test(cleaned) && !cleaned.startsWith('/')) {
+      cleaned = `/${cleaned}`;
+    }
+  } else if (cleaned.startsWith('file://')) {
+    cleaned = cleaned.slice('file://'.length);
+  }
+  try {
+    cleaned = decodeURIComponent(cleaned);
+  } catch {
+    // Keep raw
+  }
+  return path.normalize(cleaned);
+}
+
+function scanWorkspaceContext(
+  rootDir: string,
+  query: string
+): { files: ContextCatalogEntry[]; directories: ContextCatalogEntry[] } {
+  const files: ContextCatalogEntry[] = [];
+  const directories: ContextCatalogEntry[] = [];
+  if (!fs.existsSync(rootDir)) {
+    return { files, directories };
+  }
+
+  const needle = query.trim().toLowerCase();
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  let visitedDirs = 0;
+  const deadlineMs = Date.now() + 250;
+
+  while (
+    queue.length > 0 &&
+    visitedDirs < 1500 &&
+    Date.now() < deadlineMs &&
+    (files.length < 40 || directories.length < 25)
+  ) {
+    const current = queue.shift()!;
+    visitedDirs++;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') && entry.name !== '.github') continue;
+      if (IGNORED_SCAN_DIRS.has(entry.name)) continue;
+
+      const fullPath = path.join(current.dir, entry.name);
+      const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+      const matches = !needle || rel.toLowerCase().includes(needle);
+
+      if (entry.isDirectory()) {
+        if (matches && directories.length < 25) {
+          directories.push({
+            type: 'directory',
+            label: entry.name,
+            subtitle: rel,
+            uri: pathToFileURL(fullPath).href,
+          });
+        }
+        if (current.depth < 4) {
+          queue.push({ dir: fullPath, depth: current.depth + 1 });
+        }
+      } else if (entry.isFile() && matches && files.length < 40) {
+        files.push({
+          type: 'file',
+          label: entry.name,
+          subtitle: rel,
+          uri: pathToFileURL(fullPath).href,
+        });
+      }
+    }
+  }
+
+  return { files, directories };
+}
+
+function extractModelCatalog(raw: Record<string, unknown>): {
+  models: ModelOption[];
+  supportedMimeTypes: string[];
+} {
+  const configs = Array.isArray(raw.clientModelConfigs)
+    ? (raw.clientModelConfigs as Array<Record<string, unknown>>)
+    : [];
+  const mimeSet = new Set<string>();
+  const models: ModelOption[] = [];
+
+  for (const cfg of configs) {
+    const modelOrAlias =
+      cfg.modelOrAlias && typeof cfg.modelOrAlias === 'object'
+        ? (cfg.modelOrAlias as Record<string, unknown>)
+        : {};
+    const id = typeof modelOrAlias.model === 'string' ? modelOrAlias.model : '';
+    const label = typeof cfg.label === 'string' ? cfg.label : id;
+    if (!id) continue;
+
+    const mimeMap =
+      cfg.supportedMimeTypes && typeof cfg.supportedMimeTypes === 'object'
+        ? (cfg.supportedMimeTypes as Record<string, unknown>)
+        : {};
+    const supportedMimeTypes = Object.keys(mimeMap).filter((k) => Boolean(mimeMap[k]));
+    for (const m of supportedMimeTypes) mimeSet.add(m);
+
+    const quota =
+      cfg.quotaInfo && typeof cfg.quotaInfo === 'object'
+        ? (cfg.quotaInfo as Record<string, unknown>)
+        : {};
+
+    models.push({
+      id,
+      label,
+      supportsImages: Boolean(cfg.supportsImages),
+      supportedMimeTypes,
+      remainingFraction:
+        typeof quota.remainingFraction === 'number' ? quota.remainingFraction : undefined,
+      resetTime: typeof quota.resetTime === 'string' ? quota.resetTime : undefined,
+      tagTitle: typeof cfg.tagTitle === 'string' ? cfg.tagTitle : undefined,
+      tagDescription: typeof cfg.tagDescription === 'string' ? cfg.tagDescription : undefined,
+    });
+  }
+
+  return { models, supportedMimeTypes: Array.from(mimeSet).sort() };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SECRET_FILE = path.resolve(__dirname, '..', '.bridge-secret.json');
@@ -71,10 +251,19 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(payload);
 }
 
-async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(
+  req: http.IncomingMessage,
+  maxBytes = 2 * 1024 * 1024
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error(`Request body exceeds ${Math.round(maxBytes / (1024 * 1024))}MB limit.`);
+    }
+    chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
@@ -143,6 +332,206 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // GET /api/models
+    if (req.method === 'GET' && url.pathname === '/api/models') {
+      const rawModels = await rpc.getCascadeModelConfigData();
+      const { models } = extractModelCatalog(rawModels);
+      let defaultModel: string | undefined;
+      try {
+        const userStatus = await rpc.getUserStatus();
+        const us = (userStatus.userStatus ?? {}) as Record<string, unknown>;
+        const cfgData = (us.cascadeModelConfigData ?? {}) as Record<string, unknown>;
+        const def = (cfgData.defaultOverrideModelConfig ?? {}) as Record<string, unknown>;
+        const moa = (def.modelOrAlias ?? {}) as Record<string, unknown>;
+        if (typeof moa.model === 'string') defaultModel = moa.model;
+      } catch {
+        // Optional default model hint
+      }
+      sendJson(res, 200, { models, defaultModel });
+      return;
+    }
+
+    // GET /api/permissions
+    if (req.method === 'GET' && url.pathname === '/api/permissions') {
+      const rawPerms = await rpc.getPermissionSettings();
+      const payload: PermissionSettingsState = {
+        globalPreset:
+          typeof rawPerms.globalPreset === 'string'
+            ? rawPerms.globalPreset
+            : 'AGENT_PERMISSION_PRESET_DEFAULT',
+        globalArtifactReviewMode:
+          typeof rawPerms.globalArtifactReviewMode === 'string'
+            ? rawPerms.globalArtifactReviewMode
+            : undefined,
+        presets: PERMISSION_PRESETS,
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // POST /api/permissions
+    if (req.method === 'POST' && url.pathname === '/api/permissions') {
+      const body = await readJsonBody(req);
+      const preset = typeof body.preset === 'string' ? body.preset.trim() : '';
+      const artifactReviewMode =
+        typeof body.artifactReviewMode === 'string' ? body.artifactReviewMode.trim() : undefined;
+      const validIds = new Set(PERMISSION_PRESETS.map((p) => p.id));
+      if (!validIds.has(preset)) {
+        sendJson(res, 400, { error: `Invalid permission preset: ${preset}` });
+        return;
+      }
+      await rpc.updatePermissionSettings(preset, artifactReviewMode);
+      const updated = await rpc.getPermissionSettings();
+      const payload: PermissionSettingsState = {
+        globalPreset:
+          typeof updated.globalPreset === 'string' ? updated.globalPreset : preset,
+        globalArtifactReviewMode:
+          typeof updated.globalArtifactReviewMode === 'string'
+            ? updated.globalArtifactReviewMode
+            : artifactReviewMode,
+        presets: PERMISSION_PRESETS,
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // GET /api/context
+    if (req.method === 'GET' && url.pathname === '/api/context') {
+      const conversationId = url.searchParams.get('conversationId') ?? undefined;
+      const query = url.searchParams.get('q') ?? '';
+      const needle = query.trim().toLowerCase();
+
+      const conv = conversationId
+        ? state.getConversations(true).find((c) => c.id === conversationId)
+        : undefined;
+      const wsFromConv = fileUriToLocalPath(conv?.workspace);
+      const workspaceRoot =
+        wsFromConv && fs.existsSync(wsFromConv) ? wsFromConv : process.cwd();
+
+      const { files, directories } = scanWorkspaceContext(workspaceRoot, query);
+
+      let supportedMimeTypes: string[] = [];
+      try {
+        const rawModels = await rpc.getCascadeModelConfigData();
+        supportedMimeTypes = extractModelCatalog(rawModels).supportedMimeTypes;
+      } catch {
+        // Fallback to empty
+      }
+
+      const skills: ContextCatalogEntry[] = [];
+      try {
+        const rawSkills = await rpc.getAllSkills();
+        const list = Array.isArray(rawSkills.skills)
+          ? (rawSkills.skills as Array<Record<string, unknown>>)
+          : [];
+        for (const s of list) {
+          const name = typeof s.name === 'string' ? s.name : '';
+          const desc = typeof s.description === 'string' ? s.description : '';
+          const skillPath = typeof s.path === 'string' ? s.path : undefined;
+          if (!name) continue;
+          if (needle && !name.toLowerCase().includes(needle) && !desc.toLowerCase().includes(needle)) {
+            continue;
+          }
+          skills.push({
+            type: 'skill',
+            label: name,
+            subtitle: desc.slice(0, 120),
+            uri: skillPath ? pathToFileURL(skillPath).href : undefined,
+            content:
+              typeof s.content === 'string' && s.content.length > 0
+                ? s.content.slice(0, 16_000)
+                : `Use skill "${name}": ${desc}`,
+          });
+        }
+      } catch {
+        // Optional
+      }
+
+      const rules: ContextCatalogEntry[] = [];
+      try {
+        const rawRules = await rpc.getAllRules();
+        const list = Array.isArray(rawRules.memories)
+          ? (rawRules.memories as Array<Record<string, unknown>>)
+          : [];
+        for (const r of list) {
+          const title = typeof r.title === 'string' ? r.title : '';
+          const scope =
+            r.scope && typeof r.scope === 'object'
+              ? (r.scope as Record<string, unknown>)
+              : {};
+          const projScope =
+            scope.projectScope && typeof scope.projectScope === 'object'
+              ? (scope.projectScope as Record<string, unknown>)
+              : {};
+          const desc = typeof projScope.description === 'string' ? projScope.description : '';
+          const absUri =
+            typeof projScope.absoluteFilePath === 'string'
+              ? projScope.absoluteFilePath
+              : undefined;
+          if (!title) continue;
+          if (needle && !title.toLowerCase().includes(needle) && !desc.toLowerCase().includes(needle)) {
+            continue;
+          }
+          rules.push({
+            type: 'rule',
+            label: title,
+            subtitle: desc.slice(0, 120),
+            uri: absUri,
+            content: `Apply rule "${title}": ${desc}`,
+          });
+        }
+      } catch {
+        // Optional
+      }
+
+      const workflows: ContextCatalogEntry[] = [];
+      try {
+        const rawWorkflows = await rpc.getAllWorkflows();
+        const list = Array.isArray(rawWorkflows.workflows)
+          ? (rawWorkflows.workflows as Array<Record<string, unknown>>)
+          : [];
+        for (const w of list) {
+          const name = typeof w.name === 'string' ? w.name : '';
+          const desc = typeof w.description === 'string' ? w.description : '';
+          if (!name) continue;
+          if (needle && !name.toLowerCase().includes(needle)) continue;
+          workflows.push({
+            type: 'workflow',
+            label: name,
+            subtitle: desc.slice(0, 120),
+            content: typeof w.content === 'string' ? w.content.slice(0, 16_000) : name,
+          });
+        }
+      } catch {
+        // Optional
+      }
+
+      const conversations: ContextCatalogEntry[] = state
+        .getConversations(false)
+        .filter((c) => c.id !== conversationId)
+        .filter((c) => !needle || c.title.toLowerCase().includes(needle))
+        .slice(0, 20)
+        .map((c) => ({
+          type: 'conversation',
+          label: c.title,
+          subtitle: `${c.stepCount} steps • ${c.status}`,
+          content: `Referenced conversation "${c.title}" (ID: ${c.id})`,
+        }));
+
+      const catalog: ContextCatalog = {
+        workspaceRoot,
+        supportedMimeTypes,
+        files,
+        directories,
+        skills: skills.slice(0, 25),
+        rules: rules.slice(0, 25),
+        workflows: workflows.slice(0, 25),
+        conversations,
+      };
+      sendJson(res, 200, catalog);
+      return;
+    }
+
     // GET /api/conversations
     if (req.method === 'GET' && url.pathname === '/api/conversations') {
       const includeArchived = url.searchParams.get('includeArchived') === 'true';
@@ -179,14 +568,44 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (req.method === 'POST' && action === 'messages') {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, 25 * 1024 * 1024);
         const text = typeof body.text === 'string' ? body.text.trim() : '';
-        if (!text) {
-          sendJson(res, 400, { error: 'Message text is required.' });
+        const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+        const rawMedia = Array.isArray(body.media) ? body.media : [];
+        const rawContext = Array.isArray(body.contextItems) ? body.contextItems : [];
+
+        const media: MediaAttachment[] = rawMedia
+          .filter(
+            (m): m is Record<string, unknown> =>
+              Boolean(m) &&
+              typeof m === 'object' &&
+              typeof (m as Record<string, unknown>).mimeType === 'string' &&
+              typeof (m as Record<string, unknown>).inlineData === 'string'
+          )
+          .map((m) => ({
+            mimeType: String(m.mimeType),
+            inlineData: String(m.inlineData),
+            displayName: typeof m.displayName === 'string' ? m.displayName : undefined,
+            uri: typeof m.uri === 'string' ? m.uri : undefined,
+          }));
+
+        const contextItems: ContextAttachment[] = rawContext
+          .filter((c): c is Record<string, unknown> => Boolean(c) && typeof c === 'object')
+          .map((c) => ({
+            type: (typeof c.type === 'string' ? c.type : 'textBlock') as ContextAttachment['type'],
+            uri: typeof c.uri === 'string' ? c.uri : undefined,
+            label: typeof c.label === 'string' ? c.label : undefined,
+            content: typeof c.content === 'string' ? c.content : undefined,
+            startLine: typeof c.startLine === 'number' ? c.startLine : undefined,
+            endLine: typeof c.endLine === 'number' ? c.endLine : undefined,
+          }));
+
+        if (!text && media.length === 0 && contextItems.length === 0) {
+          sendJson(res, 400, { error: 'Message text or at least one attachment is required.' });
           return;
         }
         state.watchConversation(cascadeId);
-        await rpc.sendUserCascadeMessage(cascadeId, text);
+        await rpc.sendUserCascadeMessage(cascadeId, text, { model, media, contextItems });
         const trajectory = await state.refreshTrajectory(cascadeId);
         sendJson(res, 200, { ok: true, seq: state.getStatus().seq, trajectory });
         return;

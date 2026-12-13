@@ -49,6 +49,13 @@ class MainActivity : ComponentActivity() {
                 val connectionError by viewModel.connectionError.collectAsState()
                 val showArchived by viewModel.showArchived.collectAsState()
                 val updateState by viewModel.updateState.collectAsState()
+                val models by viewModel.models.collectAsState()
+                val defaultModel by viewModel.defaultModel.collectAsState()
+                val selectedModelId by viewModel.selectedModelId.collectAsState()
+                val permissionSettings by viewModel.permissionSettings.collectAsState()
+                val contextCatalog by viewModel.contextCatalog.collectAsState()
+                val isLoadingContext by viewModel.isLoadingContext.collectAsState()
+                val draftAttachments by viewModel.draftAttachments.collectAsState()
 
                 val combinedError = actionError ?: connectionError
 
@@ -63,12 +70,14 @@ class MainActivity : ComponentActivity() {
                         bridgeStatus = bridgeStatus,
                         conversations = conversations,
                         showArchived = showArchived,
+                        permissionSettings = permissionSettings,
                         updateState = updateState,
                         isRefreshing = isRefreshing,
                         errorText = combinedError,
                         onSelectConversation = { id -> viewModel.selectConversation(id) },
                         onCreateConversation = { viewModel.createNewConversation() },
                         onToggleShowArchived = { viewModel.toggleShowArchived() },
+                        onChangePermissionPreset = { preset -> viewModel.updatePermissionPreset(preset) },
                         onRefresh = { viewModel.refreshNow() },
                         onRediscover = { viewModel.rediscoverLanguageServer() },
                         onCheckUpdate = { viewModel.checkForAppUpdate(syncFromGitHub = true) },
@@ -88,11 +97,25 @@ class MainActivity : ComponentActivity() {
                     ChatScreen(
                         trajectory = trajectories[activeId],
                         fallbackTitle = fallbackTitle,
+                        models = models,
+                        defaultModelId = defaultModel,
+                        selectedModelId = selectedModelId,
+                        permissionSettings = permissionSettings,
+                        contextCatalog = contextCatalog,
+                        isLoadingContext = isLoadingContext,
+                        draftAttachments = draftAttachments,
                         isRefreshing = isRefreshing,
                         isSending = isSending,
                         errorText = combinedError,
                         onBack = { viewModel.selectConversation(null) },
                         onRefresh = { viewModel.refreshNow() },
+                        onSelectModel = { modelId -> viewModel.selectModel(modelId) },
+                        onChangePermissionPreset = { preset -> viewModel.updatePermissionPreset(preset) },
+                        onLoadContextCatalog = { query -> viewModel.loadContextCatalog(activeId, query) },
+                        onAttachLocalUri = { uri -> viewModel.attachLocalUri(uri) },
+                        onAttachContextEntry = { entry -> viewModel.attachContextEntry(entry) },
+                        onAttachTextSnippet = { label, content -> viewModel.attachTextSnippet(label, content) },
+                        onRemoveDraftAttachment = { id -> viewModel.removeDraftAttachment(id) },
                         onSendMessage = { text -> viewModel.sendMessage(activeId, text) },
                         onApprove = { stepIndex, approved, kind ->
                             viewModel.submitApproval(activeId, stepIndex, approved, kind)
