@@ -52,6 +52,7 @@ export interface ConversationSummary {
 
 export interface NormalizedTrajectory {
   id: string;
+  trajectoryId?: string;
   title: string;
   workspace?: string;
   status: ConversationStatus;

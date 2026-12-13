@@ -136,28 +136,29 @@ export class ConnectRpcClient {
 
   handleCascadeUserInteraction(params: {
     cascadeId: string;
+    trajectoryId?: string;
     stepIndex: number;
     approved: boolean;
     kind?: string;
+    commandLine?: string;
     responseText?: string;
   }): Promise<Record<string, unknown>> {
-    const { cascadeId, stepIndex, approved, kind, responseText } = params;
+    const { cascadeId, trajectoryId, stepIndex, approved, kind, commandLine, responseText } =
+      params;
 
-    // Build interaction payload covering common Antigravity/Cascade interaction types.
     const interaction: Record<string, unknown> = {
-      trajectoryId: cascadeId,
+      trajectoryId: trajectoryId ?? cascadeId,
       stepIndex,
     };
 
-    if (kind === 'command') {
-      interaction.runCommand = { confirm: approved };
-    } else if (kind === 'file') {
+    if (kind === 'file') {
       interaction.filePermission = { allow: approved };
     } else if (responseText !== undefined) {
       interaction.freeform = { response: responseText };
     } else {
-      interaction.confirm = approved;
-      interaction.runCommand = { confirm: approved };
+      interaction.runCommand = commandLine
+        ? { confirm: approved, proposedCommandLine: commandLine }
+        : { confirm: approved };
     }
 
     return this.call('HandleCascadeUserInteraction', {
