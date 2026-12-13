@@ -1,7 +1,10 @@
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import type { DiscoveredServer } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -53,6 +56,74 @@ function parseWorkspaceId(commandLine: string): string | undefined {
   return match ? (match[1] ?? match[2] ?? match[3]) : undefined;
 }
 
+export interface DaemonFileCandidate {
+  fileName: string;
+  pid: number;
+  httpPort?: number;
+  httpsPort?: number;
+  csrfToken: string;
+  lsVersion?: string;
+  mtimeMs: number;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM';
+  }
+}
+
+function asValidPort(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * Enumerates Antigravity 2.x daemon discovery JSON files (e.g. hub_<port>.json).
+ */
+export function listDaemonFileCandidates(): DaemonFileCandidate[] {
+  const daemonDir = process.env.LS_DAEMON_DIR || path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(daemonDir);
+  } catch {
+    return [];
+  }
+
+  const parsed: DaemonFileCandidate[] = [];
+  for (const fileName of entries) {
+    if (!fileName.endsWith('.json')) continue;
+    const fullPath = path.join(daemonDir, fileName);
+    try {
+      const stat = fs.statSync(fullPath);
+      const raw = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as Record<string, unknown>;
+      const csrfToken = typeof raw.csrfToken === 'string' ? raw.csrfToken.trim() : '';
+      const httpPort = asValidPort(raw.httpPort);
+      const httpsPort = asValidPort(raw.httpsPort);
+      if (!csrfToken || (!httpPort && !httpsPort)) continue;
+
+      parsed.push({
+        fileName,
+        pid: typeof raw.pid === 'number' ? raw.pid : 0,
+        httpPort,
+        httpsPort,
+        csrfToken,
+        lsVersion: typeof raw.lsVersion === 'string' && raw.lsVersion.length > 0 ? raw.lsVersion : undefined,
+        mtimeMs: stat.mtimeMs,
+      });
+    } catch {
+      // Ignore unreadable or malformed daemon files
+    }
+  }
+
+  parsed.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const alive = parsed.filter((entry) => entry.pid > 0 && isPidAlive(entry.pid));
+  return alive.length > 0 ? alive : parsed.slice(0, 3);
+}
+
 /**
  * Enumerates candidate Antigravity Language Server processes and their listening loopback ports on Windows.
  */
@@ -68,7 +139,7 @@ export async function listWindowsCandidates(): Promise<CandidateProcess[]> {
 $ErrorActionPreference = 'SilentlyContinue'
 $procs = Get-CimInstance Win32_Process | Where-Object {
   ($_.Name -match 'language_server|agy|antigravity') -and
-  ($_.CommandLine -match '--csrf_token|--extension_server_port|--lsp_port|--server_port|--hub')
+  ($_.CommandLine -match '--csrf_token|--extension_server_port|--lsp_port|--server_port|--hub|--subclient_type|--https_server_port|--http_server_port')
 }
 $result = @()
 foreach ($p in $procs) {
@@ -161,6 +232,7 @@ export function postConnectRpc<T = unknown>(options: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(payload),
           'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrfToken,
           'x-codeium-csrf-token': csrfToken,
         },
       },
@@ -196,6 +268,99 @@ export function postConnectRpc<T = unknown>(options: {
   });
 }
 
+async function probeEndpoint(options: {
+  pid: number;
+  processName: string;
+  protocol: 'https' | 'http';
+  host: string;
+  port: number;
+  csrfToken: string;
+  workspaceId?: string;
+  servicePrefixes: string[];
+  attempts: ProbeAttempt[];
+  timeoutMs?: number;
+}): Promise<DiscoveredServer | null> {
+  const {
+    pid,
+    processName,
+    protocol,
+    host,
+    port,
+    csrfToken,
+    workspaceId,
+    servicePrefixes,
+    attempts,
+    timeoutMs = 2_000,
+  } = options;
+
+  for (const servicePrefix of servicePrefixes) {
+    for (const method of PROBE_METHODS) {
+      try {
+        const res = await postConnectRpc({
+          protocol,
+          host,
+          port,
+          servicePrefix,
+          method,
+          csrfToken,
+          timeoutMs,
+        });
+        const ok = res.statusCode >= 200 && res.statusCode < 300;
+        attempts.push({
+          pid,
+          processName,
+          protocol,
+          port,
+          servicePrefix,
+          method,
+          ok,
+          httpStatus: res.statusCode,
+        });
+        if (ok) {
+          return {
+            pid,
+            processName,
+            protocol,
+            host,
+            port,
+            csrfToken,
+            servicePrefix,
+            workspaceId,
+            discoveredAt: new Date().toISOString(),
+          };
+        }
+        if (res.statusCode === 401 || res.statusCode === 403) {
+          break;
+        }
+      } catch (err) {
+        attempts.push({
+          pid,
+          processName,
+          protocol,
+          port,
+          servicePrefix,
+          method,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        break;
+      }
+    }
+  }
+
+  return null;
+}
+
+function parseHostPort(address: string): { host: string; port: number } | null {
+  const trimmed = address.trim().replace(/^https?:\/\//i, '');
+  const idx = trimmed.lastIndexOf(':');
+  if (idx <= 0) return null;
+  const host = trimmed.slice(0, idx).replace(/^\[|\]$/g, '');
+  const port = Number(trimmed.slice(idx + 1));
+  if (!host || !Number.isInteger(port) || port <= 0) return null;
+  return { host, port };
+}
+
 /**
  * Discovers the active Antigravity Language Server on localhost.
  * Respects manual overrides via LS_PORT, LS_CSRF_TOKEN, LS_PROTOCOL, and LS_SERVICE_PREFIX.
@@ -206,146 +371,137 @@ export async function discoverAntigravityServer(): Promise<{
   attempts: ProbeAttempt[];
 }> {
   const attempts: ProbeAttempt[] = [];
+  const candidates: CandidateProcess[] = [];
   const servicePrefixes = process.env.LS_SERVICE_PREFIX
     ? [process.env.LS_SERVICE_PREFIX, ...DEFAULT_SERVICE_PREFIXES]
     : DEFAULT_SERVICE_PREFIXES;
+
+  const protocols: Array<'https' | 'http'> =
+    process.env.LS_PROTOCOL === 'http'
+      ? ['http']
+      : process.env.LS_PROTOCOL === 'https'
+        ? ['https']
+        : ['https', 'http'];
 
   // 1. Check explicit manual override first
   const envPort = process.env.LS_PORT ? Number(process.env.LS_PORT) : null;
   const envToken = process.env.LS_CSRF_TOKEN ?? null;
   if (envPort && envToken) {
-    const protocols: Array<'https' | 'http'> =
-      process.env.LS_PROTOCOL === 'http'
-        ? ['http']
-        : process.env.LS_PROTOCOL === 'https'
-          ? ['https']
-          : ['https', 'http'];
-
     for (const protocol of protocols) {
-      for (const servicePrefix of servicePrefixes) {
-        for (const method of PROBE_METHODS) {
-          try {
-            const res = await postConnectRpc({
-              protocol,
-              host: '127.0.0.1',
-              port: envPort,
-              servicePrefix,
-              method,
-              csrfToken: envToken,
-              timeoutMs: 2_500,
-            });
-            const ok = res.statusCode >= 200 && res.statusCode < 300;
-            attempts.push({
-              pid: 0,
-              processName: 'manual-env',
-              protocol,
-              port: envPort,
-              servicePrefix,
-              method,
-              ok,
-              httpStatus: res.statusCode,
-            });
-            if (ok) {
-              return {
-                server: {
-                  pid: 0,
-                  processName: 'manual-env',
-                  protocol,
-                  host: '127.0.0.1',
-                  port: envPort,
-                  csrfToken: envToken,
-                  servicePrefix,
-                  discoveredAt: new Date().toISOString(),
-                },
-                candidates: [],
-                attempts,
-              };
-            }
-          } catch (err) {
-            attempts.push({
-              pid: 0,
-              processName: 'manual-env',
-              protocol,
-              port: envPort,
-              servicePrefix,
-              method,
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
+      const server = await probeEndpoint({
+        pid: 0,
+        processName: 'manual-env',
+        protocol,
+        host: '127.0.0.1',
+        port: envPort,
+        csrfToken: envToken,
+        servicePrefixes,
+        attempts,
+        timeoutMs: 2_500,
+      });
+      if (server) {
+        return { server, candidates, attempts };
+      }
+    }
+  }
+
+  // 2. Antigravity 2.x daemon files (%USERPROFILE%\.gemini\antigravity\daemon\*.json)
+  const daemonEntries = listDaemonFileCandidates();
+  for (const entry of daemonEntries) {
+    const ports = [entry.httpPort, entry.httpsPort].filter((p): p is number => Boolean(p));
+    candidates.push({
+      pid: entry.pid,
+      name: `daemon:${entry.fileName}`,
+      commandLine: '',
+      csrfToken: entry.csrfToken,
+      ports,
+    });
+  }
+
+  for (const entry of daemonEntries) {
+    const pairs: Array<{ protocol: 'http' | 'https'; port: number }> = [];
+    if (process.env.LS_PROTOCOL === 'https') {
+      if (entry.httpsPort) pairs.push({ protocol: 'https', port: entry.httpsPort });
+    } else if (process.env.LS_PROTOCOL === 'http') {
+      if (entry.httpPort) pairs.push({ protocol: 'http', port: entry.httpPort });
+    } else {
+      if (entry.httpPort) pairs.push({ protocol: 'http', port: entry.httpPort });
+      if (entry.httpsPort) pairs.push({ protocol: 'https', port: entry.httpsPort });
+    }
+
+    const processName = entry.lsVersion
+      ? `language_server (v${entry.lsVersion})`
+      : 'language_server (daemon)';
+
+    for (const { protocol, port } of pairs) {
+      const server = await probeEndpoint({
+        pid: entry.pid,
+        processName,
+        protocol,
+        host: '127.0.0.1',
+        port,
+        csrfToken: entry.csrfToken,
+        servicePrefixes,
+        attempts,
+      });
+      if (server) {
+        return { server, candidates, attempts };
+      }
+    }
+  }
+
+  // 3. Auto-discover on Windows via CIM + TCP connections (legacy CLI --csrf_token builds)
+  const winCandidates = await listWindowsCandidates();
+  candidates.push(...winCandidates);
+  const withToken = winCandidates.filter((c) => Boolean(c.csrfToken));
+
+  for (const candidate of withToken) {
+    const csrfToken = candidate.csrfToken!;
+    for (const port of candidate.ports) {
+      for (const protocol of protocols) {
+        const server = await probeEndpoint({
+          pid: candidate.pid,
+          processName: candidate.name,
+          protocol,
+          host: '127.0.0.1',
+          port,
+          csrfToken,
+          workspaceId: candidate.workspaceId,
+          servicePrefixes,
+          attempts,
+        });
+        if (server) {
+          return { server, candidates, attempts };
         }
       }
     }
   }
 
-  // 2. Auto-discover on Windows via CIM + TCP connections
-  const candidates = await listWindowsCandidates();
-  const withToken = candidates.filter((c) => Boolean(c.csrfToken));
-
-  for (const candidate of withToken) {
-    const csrfToken = candidate.csrfToken!;
-    for (const port of candidate.ports) {
-      for (const protocol of ['https', 'http'] as const) {
-        for (const servicePrefix of servicePrefixes) {
-          // Try GetAllCascadeTrajectories first so we prefer the Cascade-capable LS port
-          for (const method of PROBE_METHODS) {
-            try {
-              const res = await postConnectRpc({
-                protocol,
-                host: '127.0.0.1',
-                port,
-                servicePrefix,
-                method,
-                csrfToken,
-                timeoutMs: 2_000,
-              });
-              const ok = res.statusCode >= 200 && res.statusCode < 300;
-              attempts.push({
-                pid: candidate.pid,
-                processName: candidate.name,
-                protocol,
-                port,
-                servicePrefix,
-                method,
-                ok,
-                httpStatus: res.statusCode,
-              });
-              if (ok) {
-                return {
-                  server: {
-                    pid: candidate.pid,
-                    processName: candidate.name,
-                    protocol,
-                    host: '127.0.0.1',
-                    port,
-                    csrfToken,
-                    servicePrefix,
-                    workspaceId: candidate.workspaceId,
-                    discoveredAt: new Date().toISOString(),
-                  },
-                  candidates,
-                  attempts,
-                };
-              }
-              // 404 on first method means wrong port or wrong service prefix, try next method only if 404/unimplemented
-              if (res.statusCode === 401 || res.statusCode === 403) {
-                break;
-              }
-            } catch (err) {
-              attempts.push({
-                pid: candidate.pid,
-                processName: candidate.name,
-                protocol,
-                port,
-                servicePrefix,
-                method,
-                ok: false,
-                error: err instanceof Error ? err.message : String(err),
-              });
-              // Connection error on this protocol/port: no point testing other methods on the same protocol/port
-              break;
-            }
-          }
+  // 4. Agent shell env fallback (ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN)
+  const envAddress = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const agyCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (envAddress && agyCsrf) {
+    const parsedAddr = parseHostPort(envAddress);
+    if (parsedAddr) {
+      const envProtocols: Array<'http' | 'https'> =
+        process.env.LS_PROTOCOL === 'https'
+          ? ['https']
+          : process.env.LS_PROTOCOL === 'http'
+            ? ['http']
+            : ['http', 'https'];
+      for (const protocol of envProtocols) {
+        const server = await probeEndpoint({
+          pid: 0,
+          processName: 'antigravity-env',
+          protocol,
+          host: parsedAddr.host,
+          port: parsedAddr.port,
+          csrfToken: agyCsrf,
+          servicePrefixes,
+          attempts,
+        });
+        if (server) {
+          return { server, candidates, attempts };
         }
       }
     }
