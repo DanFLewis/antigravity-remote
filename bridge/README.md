@@ -33,6 +33,8 @@ For zero-dependency quick checks before installing Node.js:
 | `BRIDGE_PORT` | `4780` | Port exposed to Tailscale / LAN |
 | `BRIDGE_HOST` | `0.0.0.0` | Bind interface |
 | `BRIDGE_PUBLIC_HOST` | Auto-detected (prefers Tailscale `100.x.x.x`, then LAN IP) | Host embedded in pairing QR code |
+| `BRIDGE_PWA_URL` | `http://<BRIDGE_PUBLIC_HOST>:<BRIDGE_PORT>` | Public/HTTPS base URL printed for the one-tap iOS/Web PWA pairing link (e.g. `https://my-pc.tailnet.ts.net`) |
+| `PUSH_SUBJECT` | `mailto:antigravity-remote@localhost` | VAPID subject identifier for Web Push notifications |
 | `BRIDGE_TOKEN` | Auto-generated in `.bridge-secret.json` | Bearer token required by Android app |
 | `GITHUB_REPO` | Auto-detected from `git remote` (fallback: `DanFLewis/antigravity-remote`) | Repo used by `POST /api/update/sync` (HTTPS Releases + `gh` CLI fallback) |
 | `LS_DAEMON_DIR` | `~/.gemini/antigravity/daemon` | Override Antigravity 2.x daemon discovery directory |
@@ -45,9 +47,13 @@ For zero-dependency quick checks before installing Node.js:
 
 All `/api/*` and `/ws` endpoints require `Authorization: Bearer <token>` (or `?token=<token>` on WebSocket).
 
+- `GET /` — Built-in mobile-first iOS / Web PWA shell (static assets only; all data/APIs require Bearer auth)
 - `GET /health` — Unauthenticated liveness probe
 - `GET /api/status` — Bridge & discovered Language Server status
 - `POST /api/rediscover` — Force immediate Language Server re-discovery
+- `GET /api/push/vapid-key` — Return VAPID public key for Web Push subscription
+- `POST /api/push/subscribe` / `POST /api/push/unsubscribe` — Register/remove a browser/iOS PWA Web Push subscription
+- `POST /api/push/test` — Send a test Web Push alert to all subscribed devices
 - `GET /api/update` — Return staged APK version metadata (`bridge/updates/update-manifest.json`)
 - `POST /api/update/sync` — Pull the latest signed GitHub Release APK into `bridge/updates/` via direct HTTPS (with `gh` CLI fallback)
 - `GET /api/update/apk` — Stream staged `antigravity-remote.apk` with `Content-Length` and `X-APK-SHA256`

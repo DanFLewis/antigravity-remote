@@ -3,6 +3,7 @@ bridge/node_modules/
 bridge/dist/
 bridge/updates/
 bridge/.bridge-secret.json
+bridge/.bridge-push.json
 bridge/probe-report.json
 
 # Android / Gradle
