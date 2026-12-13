@@ -12,6 +12,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.agyremote.app.MainActivity
+import com.agyremote.app.R
 
 class AgentNotifier(private val context: Context) {
 
@@ -94,7 +95,8 @@ class AgentNotifier(private val context: Context) {
         )
 
         val notification = NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setSmallIcon(R.drawable.ic_antigravity_notification)
+            .setColor(0xFF8AB4F8.toInt())
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
