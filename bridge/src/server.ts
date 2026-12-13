@@ -803,7 +803,7 @@ server.listen(PORT, HOST, () => {
   };
 
   console.log('\n=======================================================');
-  console.log(' Antigravity Remote Bridge (Windows ConnectRPC Daemon)');
+  console.log(` Antigravity Remote Bridge (ConnectRPC Daemon - ${process.platform})`);
   console.log('=======================================================');
   console.log(`Listening on:  http://${HOST}:${PORT}`);
   if (addrs.tailscale) {

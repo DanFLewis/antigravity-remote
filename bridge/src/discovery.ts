@@ -191,6 +191,130 @@ if ($result.Count -eq 0) {
     .filter((c) => c.ports.length > 0);
 }
 
+async function getListeningPortsMap(pids: number[]): Promise<Map<number, number[]>> {
+  const portMap = new Map<number, number[]>();
+  const addPort = (pid: number, port: number) => {
+    if (!Number.isInteger(pid) || !Number.isInteger(port) || port <= 0) return;
+    const existing = portMap.get(pid) ?? [];
+    if (!existing.includes(port)) {
+      existing.push(port);
+      portMap.set(pid, existing);
+    }
+  };
+
+  if (pids.length === 0) return portMap;
+
+  // Try lsof first (available on macOS and most Linux distributions)
+  try {
+    const { stdout } = await execFileAsync(
+      'lsof',
+      ['-nP', '-a', '-p', pids.join(','), '-iTCP', '-sTCP:LISTEN', '-F', 'pn'],
+      { timeout: 10_000, maxBuffer: 4 * 1024 * 1024 }
+    );
+    let currentPid = 0;
+    for (const line of stdout.split(/\r?\n/)) {
+      if (line.startsWith('p')) {
+        currentPid = Number(line.slice(1));
+      } else if (line.startsWith('n') && currentPid > 0) {
+        const match = line.match(/:(\d+)$/);
+        if (match) {
+          addPort(currentPid, Number(match[1]));
+        }
+      }
+    }
+    if (portMap.size > 0) {
+      return portMap;
+    }
+  } catch {
+    // Fall back to ss below when lsof is unavailable or finds no ports
+  }
+
+  // Fallback for minimal Linux installs where ss is present without lsof
+  try {
+    const targetSet = new Set(pids);
+    const { stdout } = await execFileAsync('ss', ['-tlnp'], {
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    for (const line of stdout.split(/\r?\n/)) {
+      const portMatch = line.match(/(?:127\.0\.0\.1|\[::1\]|0\.0\.0\.0|\[::\]|\*):(\d+)\b/);
+      if (!portMatch) continue;
+      const port = Number(portMatch[1]);
+      for (const pidMatch of line.matchAll(/pid=(\d+)/g)) {
+        const pid = Number(pidMatch[1]);
+        if (targetSet.has(pid)) {
+          addPort(pid, port);
+        }
+      }
+    }
+  } catch {
+    // Ignore missing ss
+  }
+
+  return portMap;
+}
+
+/**
+ * Enumerates candidate Antigravity Language Server processes and listening ports on macOS and Linux.
+ */
+export async function listPosixCandidates(): Promise<CandidateProcess[]> {
+  let stdout = '';
+  try {
+    const res = await execFileAsync('ps', ['-eo', 'pid=,comm=,args='], {
+      timeout: 10_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    stdout = res.stdout;
+  } catch {
+    return [];
+  }
+
+  const nameRe = /language_server|agy|antigravity/i;
+  const flagRe =
+    /--csrf_token|--extension_server_port|--lsp_port|--server_port|--hub|--subclient_type|--https_server_port|--http_server_port/i;
+
+  const matched: Array<{ pid: number; name: string; commandLine: string }> = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = line.match(/^\s*(\d+)\s+(\S+)\s+(.*)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const name = m[2];
+    const commandLine = m[3] ?? '';
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    if (!(nameRe.test(name) || nameRe.test(commandLine))) continue;
+    if (!flagRe.test(commandLine)) continue;
+    matched.push({ pid, name, commandLine });
+  }
+
+  if (matched.length === 0) return [];
+
+  const portMap = await getListeningPortsMap(matched.map((p) => p.pid));
+  return matched
+    .map((item) => ({
+      pid: item.pid,
+      name: item.name,
+      commandLine: item.commandLine,
+      csrfToken: parseCsrfToken(item.commandLine),
+      workspaceId: parseWorkspaceId(item.commandLine),
+      ports: portMap.get(item.pid) ?? [],
+    }))
+    .filter((c) => c.ports.length > 0);
+}
+
+/**
+ * Enumerates candidate Antigravity Language Server processes and their listening loopback ports on the current OS.
+ */
+export async function listPlatformCandidates(): Promise<CandidateProcess[]> {
+  if (process.platform === 'win32') {
+    try {
+      return await listWindowsCandidates();
+    } catch {
+      return [];
+    }
+  }
+  return listPosixCandidates();
+}
+
 /**
  * Low-level ConnectRPC JSON POST call supporting both local self-signed HTTPS and HTTP.
  */
@@ -405,7 +529,7 @@ export async function discoverAntigravityServer(): Promise<{
     }
   }
 
-  // 2. Antigravity 2.x daemon files (%USERPROFILE%\.gemini\antigravity\daemon\*.json)
+  // 2. Antigravity 2.x daemon files (~/.gemini/antigravity/daemon/*.json)
   const daemonEntries = listDaemonFileCandidates();
   for (const entry of daemonEntries) {
     const ports = [entry.httpPort, entry.httpsPort].filter((p): p is number => Boolean(p));
@@ -450,10 +574,10 @@ export async function discoverAntigravityServer(): Promise<{
     }
   }
 
-  // 3. Auto-discover on Windows via CIM + TCP connections (legacy CLI --csrf_token builds)
-  const winCandidates = await listWindowsCandidates();
-  candidates.push(...winCandidates);
-  const withToken = winCandidates.filter((c) => Boolean(c.csrfToken));
+  // 3. Auto-discover via OS process + TCP socket scan (legacy CLI --csrf_token builds)
+  const osCandidates = await listPlatformCandidates();
+  candidates.push(...osCandidates);
+  const withToken = osCandidates.filter((c) => Boolean(c.csrfToken));
 
   for (const candidate of withToken) {
     const csrfToken = candidate.csrfToken!;

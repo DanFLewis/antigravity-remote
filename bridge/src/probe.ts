@@ -28,7 +28,7 @@ function summarizeKeys(obj: unknown, depth = 0): unknown {
 }
 
 async function main() {
-  console.log('=== Antigravity Windows ConnectRPC Probe ===\n');
+  console.log(`=== Antigravity ConnectRPC Probe (${process.platform}) ===\n`);
 
   const discovery = await discoverAntigravityServer();
 
