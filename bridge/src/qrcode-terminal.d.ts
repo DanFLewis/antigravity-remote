@@ -1,0 +1,10 @@
+declare module 'qrcode-terminal' {
+  const qrcode: {
+    generate(
+      input: string,
+      opts?: { small?: boolean },
+      callback?: (qrcode: string) => void
+    ): void;
+  };
+  export default qrcode;
+}

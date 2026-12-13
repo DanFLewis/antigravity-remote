@@ -1,0 +1,127 @@
+package com.agyremote.app.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class PairingPayload(
+    val url: String,
+    val token: String,
+    val hostName: String = "Windows Desktop"
+)
+
+@Serializable
+data class DiscoveredServerInfo(
+    val pid: Int = 0,
+    val processName: String = "",
+    val protocol: String = "https",
+    val host: String = "127.0.0.1",
+    val port: Int = 0,
+    val servicePrefix: String = "",
+    val workspaceId: String? = null,
+    val discoveredAt: String = "",
+    val hasCsrfToken: Boolean = false
+)
+
+@Serializable
+data class BridgeStatus(
+    val bridgeVersion: String = "",
+    val hostName: String = "",
+    val connected: Boolean = false,
+    val server: DiscoveredServerInfo? = null,
+    val lastError: String? = null,
+    val seq: Long = 0,
+    val activeConversationCount: Int = 0
+)
+
+@Serializable
+data class PendingApproval(
+    val stepIndex: Int,
+    val kind: String = "unknown",
+    val title: String = "Approval Required",
+    val description: String = "",
+    val commandLine: String? = null,
+    val filePath: String? = null
+)
+
+@Serializable
+data class NormalizedStep(
+    val index: Int,
+    val kind: String,
+    val title: String? = null,
+    val content: String = "",
+    val thinking: String? = null,
+    val commandLine: String? = null,
+    val commandOutput: String? = null,
+    val filePath: String? = null,
+    val diff: String? = null,
+    val status: String? = null,
+    val timestamp: String? = null,
+    val pendingApproval: PendingApproval? = null
+)
+
+@Serializable
+data class ConversationSummary(
+    val id: String,
+    val title: String,
+    val workspace: String? = null,
+    val status: String = "idle",
+    val stepCount: Int = 0,
+    val updatedAt: String? = null,
+    val hasPendingApproval: Boolean = false,
+    val lastMessagePreview: String? = null
+)
+
+@Serializable
+data class NormalizedTrajectory(
+    val id: String,
+    val title: String,
+    val workspace: String? = null,
+    val status: String = "idle",
+    val updatedAt: String? = null,
+    val steps: List<NormalizedStep> = emptyList(),
+    val pendingApproval: PendingApproval? = null,
+    val rawStepCount: Int = 0
+)
+
+@Serializable
+data class ConversationsResponse(
+    val seq: Long = 0,
+    val conversations: List<ConversationSummary> = emptyList()
+)
+
+@Serializable
+data class TrajectoryResponse(
+    val seq: Long = 0,
+    val trajectory: NormalizedTrajectory
+)
+
+@Serializable
+data class CreateConversationResponse(
+    val id: String
+)
+
+@Serializable
+data class BridgeEvent(
+    val seq: Long = 0,
+    val type: String,
+    val timestamp: String = "",
+    val conversationId: String? = null,
+    val status: BridgeStatus? = null,
+    val conversations: List<ConversationSummary>? = null,
+    val trajectory: NormalizedTrajectory? = null,
+    val approval: PendingApproval? = null,
+    val message: String? = null
+)
+
+@Serializable
+data class SendMessageRequest(
+    val text: String
+)
+
+@Serializable
+data class ApproveRequest(
+    val stepIndex: Int,
+    val approved: Boolean,
+    val kind: String? = null,
+    val responseText: String? = null
+)

@@ -1,0 +1,20 @@
+# Node / Bridge
+bridge/node_modules/
+bridge/dist/
+bridge/.bridge-secret.json
+bridge/probe-report.json
+
+# Android / Gradle
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+*.iml
+*.keystore
+*.jks
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log

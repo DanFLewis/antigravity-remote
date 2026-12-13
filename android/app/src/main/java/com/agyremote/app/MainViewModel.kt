@@ -1,0 +1,190 @@
+package com.agyremote.app
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.agyremote.app.data.BridgeClient
+import com.agyremote.app.data.SettingsStore
+import com.agyremote.app.data.SocketConnectionState
+import com.agyremote.app.model.BridgeStatus
+import com.agyremote.app.model.ConversationSummary
+import com.agyremote.app.model.NormalizedTrajectory
+import com.agyremote.app.model.PairingPayload
+import com.agyremote.app.notifications.AgentNotifier
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val settings = SettingsStore(application)
+    private val notifier = AgentNotifier(application)
+    private val bridge = BridgeClient(viewModelScope)
+
+    private val _pairing = MutableStateFlow(settings.getPairing())
+    val pairing: StateFlow<PairingPayload?> = _pairing.asStateFlow()
+
+    private val _selectedConversationId = MutableStateFlow<String?>(null)
+    val selectedConversationId: StateFlow<String?> = _selectedConversationId.asStateFlow()
+
+    private val _isRefreshing = MutableStateFlow(false)
+    val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    private val _isSending = MutableStateFlow(false)
+    val isSending: StateFlow<Boolean> = _isSending.asStateFlow()
+
+    private val _actionError = MutableStateFlow<String?>(null)
+    val actionError: StateFlow<String?> = _actionError.asStateFlow()
+
+    val socketState: StateFlow<SocketConnectionState> = bridge.socketState
+    val bridgeStatus: StateFlow<BridgeStatus?> = bridge.bridgeStatus
+    val conversations: StateFlow<List<ConversationSummary>> = bridge.conversations
+    val trajectories: StateFlow<Map<String, NormalizedTrajectory>> = bridge.trajectories
+    val connectionError: StateFlow<String?> = bridge.errorBanner
+
+    init {
+        _pairing.value?.let { saved ->
+            bridge.configure(saved)
+        }
+
+        viewModelScope.launch {
+            bridge.alerts.collect { event ->
+                val convId = event.conversationId ?: return@collect
+                when (event.type) {
+                    "approval_required" -> notifier.notifyApprovalRequired(
+                        conversationId = convId,
+                        title = event.approval?.title ?: "Approval Required",
+                        body = event.message ?: event.approval?.commandLine ?: "Tap to review on desktop."
+                    )
+                    "turn_completed" -> notifier.notifyTurnCompleted(
+                        conversationId = convId,
+                        title = "Antigravity Task Complete",
+                        body = event.message ?: "Your desktop agent finished its turn."
+                    )
+                }
+            }
+        }
+    }
+
+    fun onAppResumed() {
+        if (_pairing.value != null) {
+            viewModelScope.launch {
+                bridge.resyncActiveState()
+            }
+        }
+    }
+
+    suspend fun testAndSavePairing(candidate: PairingPayload): Result<BridgeStatus> {
+        val normalized = candidate.copy(
+            url = candidate.url.trim().trimEnd('/'),
+            token = candidate.token.trim(),
+            hostName = candidate.hostName.ifBlank { "Windows Desktop" }
+        )
+        val result = bridge.testConnection(normalized)
+        result.onSuccess { status ->
+            val saved = normalized.copy(hostName = status.hostName.ifBlank { normalized.hostName })
+            settings.savePairing(saved)
+            _pairing.value = saved
+            bridge.configure(saved)
+            bridge.resyncActiveState()
+        }
+        return result
+    }
+
+    fun unpair() {
+        bridge.disconnectSocket()
+        settings.clearPairing()
+        _selectedConversationId.value = null
+        _pairing.value = null
+    }
+
+    fun selectConversation(id: String?) {
+        _selectedConversationId.value = id
+        bridge.watchConversation(id)
+        if (id != null) {
+            viewModelScope.launch {
+                _isRefreshing.value = true
+                runCatching { bridge.fetchTrajectory(id) }
+                    .onFailure { _actionError.value = it.message }
+                _isRefreshing.value = false
+            }
+        }
+    }
+
+    fun refreshNow() {
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            _actionError.value = null
+            bridge.clearError()
+            runCatching { bridge.resyncActiveState() }
+                .onFailure { _actionError.value = it.message }
+            _isRefreshing.value = false
+        }
+    }
+
+    fun rediscoverLanguageServer() {
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            _actionError.value = null
+            runCatching {
+                bridge.forceRediscover()
+                bridge.fetchConversations()
+            }.onFailure { _actionError.value = it.message }
+            _isRefreshing.value = false
+        }
+    }
+
+    fun createNewConversation() {
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            _actionError.value = null
+            runCatching {
+                val id = bridge.createConversation()
+                if (id.isNotBlank()) {
+                    selectConversation(id)
+                }
+            }.onFailure { _actionError.value = it.message }
+            _isRefreshing.value = false
+        }
+    }
+
+    fun sendMessage(conversationId: String, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            _isSending.value = true
+            _actionError.value = null
+            runCatching { bridge.sendMessage(conversationId, trimmed) }
+                .onFailure { _actionError.value = it.message }
+            _isSending.value = false
+        }
+    }
+
+    fun submitApproval(conversationId: String, stepIndex: Int, approved: Boolean, kind: String?) {
+        viewModelScope.launch {
+            _isSending.value = true
+            _actionError.value = null
+            runCatching { bridge.sendApproval(conversationId, stepIndex, approved, kind) }
+                .onFailure { _actionError.value = it.message }
+            _isSending.value = false
+        }
+    }
+
+    fun cancelActiveTurn(conversationId: String) {
+        viewModelScope.launch {
+            _actionError.value = null
+            runCatching { bridge.cancelConversation(conversationId) }
+                .onFailure { _actionError.value = it.message }
+        }
+    }
+
+    fun clearActionError() {
+        _actionError.value = null
+        bridge.clearError()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        bridge.disconnectSocket()
+    }
+}

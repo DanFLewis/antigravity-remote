@@ -1,0 +1,358 @@
+package com.agyremote.app.data
+
+import com.agyremote.app.model.ApproveRequest
+import com.agyremote.app.model.BridgeEvent
+import com.agyremote.app.model.BridgeStatus
+import com.agyremote.app.model.ConversationSummary
+import com.agyremote.app.model.ConversationsResponse
+import com.agyremote.app.model.CreateConversationResponse
+import com.agyremote.app.model.NormalizedTrajectory
+import com.agyremote.app.model.PairingPayload
+import com.agyremote.app.model.SendMessageRequest
+import com.agyremote.app.model.TrajectoryResponse
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+import kotlin.math.min
+
+enum class SocketConnectionState {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    RECONNECTING
+}
+
+class BridgeClient(private val scope: CoroutineScope) {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+    }
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private var pairing: PairingPayload? = null
+    private var webSocket: WebSocket? = null
+    private var reconnectJob: Job? = null
+    private var reconnectAttempt = 0
+    private var lastSeq: Long = 0
+    private var activeWatchedId: String? = null
+
+    private val _socketState = MutableStateFlow(SocketConnectionState.DISCONNECTED)
+    val socketState: StateFlow<SocketConnectionState> = _socketState.asStateFlow()
+
+    private val _bridgeStatus = MutableStateFlow<BridgeStatus?>(null)
+    val bridgeStatus: StateFlow<BridgeStatus?> = _bridgeStatus.asStateFlow()
+
+    private val _conversations = MutableStateFlow<List<ConversationSummary>>(emptyList())
+    val conversations: StateFlow<List<ConversationSummary>> = _conversations.asStateFlow()
+
+    private val _trajectories = MutableStateFlow<Map<String, NormalizedTrajectory>>(emptyMap())
+    val trajectories: StateFlow<Map<String, NormalizedTrajectory>> = _trajectories.asStateFlow()
+
+    private val _alerts = MutableSharedFlow<BridgeEvent>(extraBufferCapacity = 32)
+    val alerts: SharedFlow<BridgeEvent> = _alerts.asSharedFlow()
+
+    private val _errorBanner = MutableStateFlow<String?>(null)
+    val errorBanner: StateFlow<String?> = _errorBanner.asStateFlow()
+
+    fun configure(newPairing: PairingPayload) {
+        val changed = pairing != newPairing
+        pairing = newPairing
+        if (changed) {
+            lastSeq = 0
+            disconnectSocket()
+            connectSocket()
+        }
+    }
+
+    fun disconnectSocket() {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        webSocket?.close(1000, "Client disconnect")
+        webSocket = null
+        _socketState.value = SocketConnectionState.DISCONNECTED
+    }
+
+    fun clearError() {
+        _errorBanner.value = null
+    }
+
+    fun connectSocket() {
+        val cfg = pairing ?: return
+        reconnectJob?.cancel()
+        webSocket?.cancel()
+
+        _socketState.value = if (reconnectAttempt == 0) {
+            SocketConnectionState.CONNECTING
+        } else {
+            SocketConnectionState.RECONNECTING
+        }
+
+        val wsBase = cfg.url
+            .trimEnd('/')
+            .replaceFirst("^https://".toRegex(), "wss://")
+            .replaceFirst("^http://".toRegex(), "ws://")
+        val encodedToken = URLEncoder.encode(cfg.token, "UTF-8")
+        val wsUrl = "$wsBase/ws?token=$encodedToken&sinceSeq=$lastSeq"
+
+        val request = Request.Builder().url(wsUrl).build()
+        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                reconnectAttempt = 0
+                _socketState.value = SocketConnectionState.CONNECTED
+                _errorBanner.value = null
+                activeWatchedId?.let { sendWatchCommand(it) }
+                // Always pull a fresh snapshot on open so a dead stream can never leave stale UI
+                scope.launch { resyncActiveState() }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleSocketMessage(text)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (code != 1000) {
+                    scheduleReconnect()
+                } else {
+                    _socketState.value = SocketConnectionState.DISCONNECTED
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                _errorBanner.value = t.message ?: "Lost connection to Windows bridge"
+                scheduleReconnect()
+            }
+        })
+    }
+
+    private fun scheduleReconnect() {
+        if (pairing == null) return
+        _socketState.value = SocketConnectionState.RECONNECTING
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            val backoffMs = min(15_000L, 1_000L * (1L shl min(reconnectAttempt, 4)))
+            reconnectAttempt++
+            delay(backoffMs)
+            connectSocket()
+        }
+    }
+
+    private fun handleSocketMessage(raw: String) {
+        try {
+            val event = json.decodeFromString<BridgeEvent>(raw)
+            if (event.seq > lastSeq) {
+                lastSeq = event.seq
+            }
+            when (event.type) {
+                "hello" -> {
+                    event.status?.let { _bridgeStatus.value = it }
+                    event.conversations?.let { _conversations.value = it }
+                }
+                "status" -> {
+                    event.status?.let { _bridgeStatus.value = it }
+                }
+                "conversations_updated" -> {
+                    event.conversations?.let { _conversations.value = it }
+                }
+                "trajectory_updated" -> {
+                    val traj = event.trajectory
+                    if (traj != null) {
+                        _trajectories.value = _trajectories.value + (traj.id to traj)
+                    }
+                }
+                "approval_required", "turn_completed" -> {
+                    _alerts.tryEmit(event)
+                }
+                "error" -> {
+                    _errorBanner.value = event.message ?: "Bridge error"
+                }
+            }
+        } catch (_: Exception) {
+            // Ignore non-event frames such as pong
+        }
+    }
+
+    fun watchConversation(conversationId: String?) {
+        activeWatchedId = conversationId
+        if (conversationId != null) {
+            sendWatchCommand(conversationId)
+        }
+    }
+
+    private fun sendWatchCommand(conversationId: String) {
+        val payload = """{"type":"watch","conversationId":${json.encodeToString(conversationId)}}"""
+        webSocket?.send(payload)
+    }
+
+    /**
+     * Called on Android app resume / screen unlock / pull-to-refresh.
+     * Re-establishes WebSocket if dropped and fetches clean REST snapshots so UI never stays locked.
+     */
+    suspend fun resyncActiveState() {
+        if (pairing == null) return
+        if (_socketState.value == SocketConnectionState.DISCONNECTED ||
+            _socketState.value == SocketConnectionState.RECONNECTING
+        ) {
+            reconnectAttempt = 0
+            connectSocket()
+        }
+        runCatching { fetchStatus() }
+        runCatching { fetchConversations() }
+        activeWatchedId?.let { id ->
+            runCatching { fetchTrajectory(id) }
+        }
+    }
+
+    suspend fun testConnection(candidate: PairingPayload): Result<BridgeStatus> = runCatching {
+        val body = executeRequest(
+            baseUrl = candidate.url.trimEnd('/'),
+            token = candidate.token,
+            method = "GET",
+            path = "/api/status"
+        )
+        json.decodeFromString<BridgeStatus>(body)
+    }
+
+    suspend fun fetchStatus(): BridgeStatus {
+        val cfg = requirePairing()
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/status")
+        return json.decodeFromString<BridgeStatus>(body).also {
+            _bridgeStatus.value = it
+        }
+    }
+
+    suspend fun forceRediscover(): BridgeStatus {
+        val cfg = requirePairing()
+        val body = executeRequest(cfg.url, cfg.token, "POST", "/api/rediscover", "{}")
+        return json.decodeFromString<BridgeStatus>(body).also {
+            _bridgeStatus.value = it
+        }
+    }
+
+    suspend fun fetchConversations(): List<ConversationSummary> {
+        val cfg = requirePairing()
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/conversations")
+        val parsed = json.decodeFromString<ConversationsResponse>(body)
+        if (parsed.seq > lastSeq) lastSeq = parsed.seq
+        _conversations.value = parsed.conversations
+        return parsed.conversations
+    }
+
+    suspend fun fetchTrajectory(id: String): NormalizedTrajectory {
+        val cfg = requirePairing()
+        val encoded = URLEncoder.encode(id, "UTF-8")
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/conversations/$encoded")
+        val parsed = json.decodeFromString<TrajectoryResponse>(body)
+        if (parsed.seq > lastSeq) lastSeq = parsed.seq
+        _trajectories.value = _trajectories.value + (parsed.trajectory.id to parsed.trajectory)
+        return parsed.trajectory
+    }
+
+    suspend fun createConversation(): String {
+        val cfg = requirePairing()
+        val body = executeRequest(cfg.url, cfg.token, "POST", "/api/conversations", "{}")
+        val created = json.decodeFromString<CreateConversationResponse>(body)
+        runCatching { fetchConversations() }
+        return created.id
+    }
+
+    suspend fun sendMessage(id: String, text: String): NormalizedTrajectory {
+        val cfg = requirePairing()
+        val encoded = URLEncoder.encode(id, "UTF-8")
+        val payload = json.encodeToString(SendMessageRequest(text))
+        val body = executeRequest(cfg.url, cfg.token, "POST", "/api/conversations/$encoded/messages", payload)
+        val parsed = json.decodeFromString<TrajectoryResponse>(body)
+        if (parsed.seq > lastSeq) lastSeq = parsed.seq
+        _trajectories.value = _trajectories.value + (parsed.trajectory.id to parsed.trajectory)
+        return parsed.trajectory
+    }
+
+    suspend fun sendApproval(
+        id: String,
+        stepIndex: Int,
+        approved: Boolean,
+        kind: String? = null
+    ): NormalizedTrajectory {
+        val cfg = requirePairing()
+        val encoded = URLEncoder.encode(id, "UTF-8")
+        val payload = json.encodeToString(
+            ApproveRequest(stepIndex = stepIndex, approved = approved, kind = kind)
+        )
+        val body = executeRequest(cfg.url, cfg.token, "POST", "/api/conversations/$encoded/approve", payload)
+        val parsed = json.decodeFromString<TrajectoryResponse>(body)
+        if (parsed.seq > lastSeq) lastSeq = parsed.seq
+        _trajectories.value = _trajectories.value + (parsed.trajectory.id to parsed.trajectory)
+        return parsed.trajectory
+    }
+
+    suspend fun cancelConversation(id: String): NormalizedTrajectory {
+        val cfg = requirePairing()
+        val encoded = URLEncoder.encode(id, "UTF-8")
+        val body = executeRequest(cfg.url, cfg.token, "POST", "/api/conversations/$encoded/cancel", "{}")
+        val parsed = json.decodeFromString<TrajectoryResponse>(body)
+        if (parsed.seq > lastSeq) lastSeq = parsed.seq
+        _trajectories.value = _trajectories.value + (parsed.trajectory.id to parsed.trajectory)
+        return parsed.trajectory
+    }
+
+    private fun requirePairing(): PairingPayload =
+        pairing ?: throw IllegalStateException("Bridge is not paired yet.")
+
+    private suspend fun executeRequest(
+        baseUrl: String,
+        token: String,
+        method: String,
+        path: String,
+        jsonBody: String? = null
+    ): String = withContext(Dispatchers.IO) {
+        val builder = Request.Builder()
+            .url("${baseUrl.trimEnd('/')}$path")
+            .header("Authorization", "Bearer $token")
+
+        when (method) {
+            "POST" -> builder.post((jsonBody ?: "{}").toRequestBody(jsonMediaType))
+            else -> builder.get()
+        }
+
+        httpClient.newCall(builder.build()).execute().use { response ->
+            val responseBody = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException("HTTP ${response.code}: ${responseBody.ifBlank { response.message }}")
+            }
+            responseBody
+        }
+    }
+}
