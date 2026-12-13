@@ -12,7 +12,7 @@ export type StepKind =
 
 export interface PendingApproval {
   stepIndex: number;
-  kind: 'command' | 'file' | 'tool' | 'question' | 'unknown';
+  kind: 'permission' | 'command' | 'file' | 'tool' | 'question' | 'unknown';
   title: string;
   description: string;
   commandLine?: string;
