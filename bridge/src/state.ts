@@ -72,12 +72,14 @@ export class BridgeStateManager extends EventEmitter {
         : null,
       lastError: this.rpc.getLastError(),
       seq: this.seq,
-      activeConversationCount: this.conversations.length,
+      activeConversationCount: this.conversations.filter((c) => !c.archived).length,
     };
   }
 
-  getConversations(): ConversationSummary[] {
-    return this.conversations;
+  getConversations(includeArchived = false): ConversationSummary[] {
+    return includeArchived
+      ? this.conversations
+      : this.conversations.filter((c) => !c.archived);
   }
 
   getCachedTrajectory(id: string): NormalizedTrajectory | undefined {
@@ -104,7 +106,7 @@ export class BridgeStateManager extends EventEmitter {
     return this.getStatus();
   }
 
-  async refreshConversations(): Promise<ConversationSummary[]> {
+  async refreshConversations(includeArchived = false): Promise<ConversationSummary[]> {
     const raw = await this.rpc.getAllCascadeTrajectories();
     const list = normalizeTrajectoryList(raw);
     const hash = JSON.stringify(list);
@@ -116,7 +118,7 @@ export class BridgeStateManager extends EventEmitter {
         conversations: list,
       });
     }
-    return this.conversations;
+    return this.getConversations(includeArchived);
   }
 
   async refreshTrajectory(id: string): Promise<NormalizedTrajectory> {
@@ -179,7 +181,9 @@ export class BridgeStateManager extends EventEmitter {
   private hasActiveSessions(): boolean {
     return (
       this.watchedIds.size > 0 ||
-      this.conversations.some((c) => c.status === 'running' || c.status === 'waiting_for_approval')
+      this.conversations.some(
+        (c) => !c.archived && (c.status === 'running' || c.status === 'waiting_for_approval')
+      )
     );
   }
 
@@ -202,10 +206,10 @@ export class BridgeStateManager extends EventEmitter {
         this.pushEvent({ type: 'status', status: this.getStatus() });
       }
 
-      // Refresh watched conversations + any running/waiting conversations so notifications fire
+      // Refresh watched conversations + any active non-archived running/waiting conversations
       const idsToRefresh = new Set<string>(this.watchedIds);
       for (const conv of this.conversations) {
-        if (conv.status === 'running' || conv.status === 'waiting_for_approval') {
+        if (!conv.archived && (conv.status === 'running' || conv.status === 'waiting_for_approval')) {
           idsToRefresh.add(conv.id);
         }
       }

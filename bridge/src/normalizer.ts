@@ -257,6 +257,19 @@ export function normalizeTrajectoryList(raw: Record<string, unknown>): Conversat
   if (summariesMap) {
     for (const [id, entry] of Object.entries(summariesMap)) {
       const rec = asRecord(entry) ?? {};
+      const trajMeta = asRecord(rec.trajectoryMetadata);
+      // Skip internal subagent child trajectories
+      if (
+        Boolean(asString(trajMeta?.parentConversationId)) ||
+        (typeof trajMeta?.nestingDepth === 'number' && trajMeta.nestingDepth > 0)
+      ) {
+        continue;
+      }
+
+      const annotations = asRecord(rec.annotations);
+      const archived = Boolean(annotations?.archived ?? rec.archived);
+      const pinned = Boolean(annotations?.pinned ?? rec.pinned);
+
       const statusStr = String(rec.status ?? '');
       const hasPendingApproval =
         statusStr.toUpperCase().includes('WAITING') ||
@@ -271,7 +284,11 @@ export function normalizeTrajectoryList(raw: Record<string, unknown>): Conversat
 
       results.push({
         id,
-        title: asString(rec.summary) ?? asString(rec.title) ?? `Chat ${id.slice(0, 8)}`,
+        title:
+          asString(annotations?.title) ??
+          asString(rec.summary) ??
+          asString(rec.title) ??
+          `Chat ${id.slice(0, 8)}`,
         workspace,
         status: mapStatus(rec.status, hasPendingApproval),
         stepCount: typeof rec.stepCount === 'number' ? rec.stepCount : 0,
@@ -280,6 +297,8 @@ export function normalizeTrajectoryList(raw: Record<string, unknown>): Conversat
           asString(rec.updatedAt) ??
           asString(rec.createdTime),
         hasPendingApproval,
+        archived,
+        pinned,
         lastMessagePreview: asString(rec.lastMessagePreview),
       });
     }
@@ -288,18 +307,29 @@ export function normalizeTrajectoryList(raw: Record<string, unknown>): Conversat
       const rec = asRecord(entry) ?? {};
       const id = asString(rec.cascadeId) ?? asString(rec.trajectoryId) ?? asString(rec.id);
       if (!id) continue;
+      const annotations = asRecord(rec.annotations);
       results.push({
         id,
-        title: asString(rec.summary) ?? asString(rec.title) ?? `Chat ${id.slice(0, 8)}`,
+        title:
+          asString(annotations?.title) ??
+          asString(rec.summary) ??
+          asString(rec.title) ??
+          `Chat ${id.slice(0, 8)}`,
         status: mapStatus(rec.status, false),
         stepCount: typeof rec.stepCount === 'number' ? rec.stepCount : 0,
         updatedAt: asString(rec.lastModifiedTime) ?? asString(rec.updatedAt),
         hasPendingApproval: false,
+        archived: Boolean(annotations?.archived ?? rec.archived),
+        pinned: Boolean(annotations?.pinned ?? rec.pinned),
       });
     }
   }
 
-  return results.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
+  return results.sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    return (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '');
+  });
 }
 
 /**

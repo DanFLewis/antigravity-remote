@@ -124,7 +124,8 @@ const server = http.createServer(async (req, res) => {
 
     // GET /api/conversations
     if (req.method === 'GET' && url.pathname === '/api/conversations') {
-      const conversations = await state.refreshConversations();
+      const includeArchived = url.searchParams.get('includeArchived') === 'true';
+      const conversations = await state.refreshConversations(includeArchived);
       sendJson(res, 200, { seq: state.getStatus().seq, conversations });
       return;
     }
@@ -208,8 +209,14 @@ const server = http.createServer(async (req, res) => {
 });
 
 // WebSocket server for real-time updates + clean reconnect resync
+type ClientSocket = WebSocket & {
+  isAlive?: boolean;
+  watchedId?: string;
+  includeArchived?: boolean;
+};
+
 const wss = new WebSocketServer({ noServer: true });
-const clients = new Set<WebSocket & { isAlive?: boolean; watchedId?: string }>();
+const clients = new Set<ClientSocket>();
 
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -225,12 +232,21 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 wss.on('connection', (rawWs: WebSocket, _req: http.IncomingMessage, url: URL) => {
-  const ws = rawWs as WebSocket & { isAlive?: boolean; watchedId?: string };
+  const ws = rawWs as ClientSocket;
   ws.isAlive = true;
+  ws.includeArchived = url.searchParams.get('includeArchived') === 'true';
   clients.add(ws);
 
   ws.on('pong', () => {
     ws.isAlive = true;
+  });
+
+  ws.on('ping', () => {
+    ws.isAlive = true;
+  });
+
+  ws.on('error', () => {
+    // Handled by close
   });
 
   // Initial hello with status + full conversation list (guarantees fresh UI on every reconnect)
@@ -239,22 +255,24 @@ wss.on('connection', (rawWs: WebSocket, _req: http.IncomingMessage, url: URL) =>
     type: 'hello',
     timestamp: new Date().toISOString(),
     status: state.getStatus(),
-    conversations: state.getConversations(),
+    conversations: state.getConversations(ws.includeArchived),
   };
   ws.send(JSON.stringify(hello));
 
-  // Replay missed events if client passed sinceSeq
+  // Replay missed events if client passed sinceSeq (skip conversations_updated since hello already sent latest)
   const sinceParam = url.searchParams.get('sinceSeq');
   if (sinceParam) {
     const missed = state.getEventsSince(Number(sinceParam));
     if (missed) {
       for (const ev of missed) {
+        if (ev.type === 'conversations_updated') continue;
         ws.send(JSON.stringify(ev));
       }
     }
   }
 
   ws.on('message', (data) => {
+    ws.isAlive = true;
     try {
       const msg = JSON.parse(data.toString()) as { type?: string; conversationId?: string };
       if (msg.type === 'watch' && msg.conversationId) {
@@ -293,9 +311,17 @@ wss.on('connection', (rawWs: WebSocket, _req: http.IncomingMessage, url: URL) =>
 
 // Broadcast state events to connected Android clients
 state.on('event', (event: BridgeEvent) => {
-  const encoded = JSON.stringify(event);
+  const encoded = event.type === 'conversations_updated' ? null : JSON.stringify(event);
   for (const client of clients) {
-    if (client.readyState === WebSocket.OPEN) {
+    if (client.readyState !== WebSocket.OPEN) continue;
+    if (event.type === 'conversations_updated') {
+      client.send(
+        JSON.stringify({
+          ...event,
+          conversations: state.getConversations(Boolean(client.includeArchived)),
+        })
+      );
+    } else if (encoded) {
       client.send(encoded);
     }
   }
@@ -312,7 +338,7 @@ const heartbeatInterval = setInterval(() => {
     client.isAlive = false;
     client.ping();
   }
-}, 15_000);
+}, 30_000);
 
 server.listen(PORT, HOST, () => {
   const addrs = detectReachableAddresses();
