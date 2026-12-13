@@ -252,10 +252,39 @@ export function normalizeStep(rawStep: unknown, index: number): NormalizedStep {
       asString(userInput.text) ??
       extractTextFromItems(userInput.items) ??
       '';
+
+    const attachments: string[] = [];
+    if (Array.isArray(userInput.media)) {
+      for (const m of userInput.media) {
+        const rec = asRecord(m);
+        const label =
+          asString(rec?.displayName) ??
+          basename(cleanFileUri(asString(rec?.uri))) ??
+          asString(rec?.mimeType);
+        if (label) attachments.push(label);
+      }
+    }
+    if (Array.isArray(userInput.items)) {
+      for (const rawItem of userInput.items) {
+        const item = asRecord(asRecord(rawItem)?.item);
+        if (!item) continue;
+        const fileUri =
+          asString(asRecord(item.file)?.absoluteUri) ??
+          asString(asRecord(item.fileLineRange)?.absoluteUri) ??
+          asString(asRecord(item.directory)?.absoluteUri);
+        const label =
+          basename(cleanFileUri(fileUri)) ??
+          asString(asRecord(item.textBlock)?.label) ??
+          asString(asRecord(item.textBlock)?.displayLabel);
+        if (label) attachments.push(label);
+      }
+    }
+
     return {
       index,
       kind: 'user',
-      content: content || '(empty prompt)',
+      content: content || (attachments.length > 0 ? '' : '(empty prompt)'),
+      ...(attachments.length > 0 ? { attachments } : {}),
       status,
       timestamp,
     };
@@ -534,6 +563,20 @@ export function normalizeTrajectory(
 
   const status = mapStatus(raw.status ?? trajectory.status ?? fallbackSummary?.status, Boolean(pendingApproval));
 
+  let activeModel: string | undefined;
+  let activeModelLabel: string | undefined;
+  const genMeta = Array.isArray(trajectory.generatorMetadata)
+    ? trajectory.generatorMetadata
+    : [];
+  for (let i = genMeta.length - 1; i >= 0; i--) {
+    const chatModel = asRecord(asRecord(genMeta[i])?.chatModel);
+    if (!chatModel) continue;
+    const customMeta = asRecord(chatModel.customMetadata);
+    activeModel = asString(customMeta?.model_enum) ?? asString(chatModel.responseModel);
+    activeModelLabel = asString(chatModel.modelDisplayName);
+    if (activeModel || activeModelLabel) break;
+  }
+
   return {
     id: cascadeId,
     trajectoryId: asString(trajectory.trajectoryId) ?? asString(raw.trajectoryId),
@@ -543,6 +586,8 @@ export function normalizeTrajectory(
       fallbackSummary?.title ??
       `Chat ${cascadeId.slice(0, 8)}`,
     workspace: fallbackSummary?.workspace,
+    activeModel,
+    activeModelLabel,
     status,
     updatedAt:
       asString(trajectory.lastModifiedTime) ??

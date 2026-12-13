@@ -56,6 +56,7 @@ data class NormalizedStep(
     val diff: String? = null,
     val diffAdditions: Int? = null,
     val diffDeletions: Int? = null,
+    val attachments: List<String> = emptyList(),
     val status: String? = null,
     val timestamp: String? = null,
     val pendingApproval: PendingApproval? = null
@@ -78,8 +79,11 @@ data class ConversationSummary(
 @Serializable
 data class NormalizedTrajectory(
     val id: String,
+    val trajectoryId: String? = null,
     val title: String,
     val workspace: String? = null,
+    val activeModel: String? = null,
+    val activeModelLabel: String? = null,
     val status: String = "idle",
     val updatedAt: String? = null,
     val steps: List<NormalizedStep> = emptyList(),
@@ -118,8 +122,96 @@ data class BridgeEvent(
 )
 
 @Serializable
+data class MediaAttachmentPayload(
+    val mimeType: String,
+    val inlineData: String,
+    val displayName: String? = null,
+    val uri: String? = null
+)
+
+@Serializable
+data class ContextAttachmentPayload(
+    val type: String,
+    val uri: String? = null,
+    val label: String? = null,
+    val content: String? = null,
+    val startLine: Int? = null,
+    val endLine: Int? = null
+)
+
+@Serializable
 data class SendMessageRequest(
-    val text: String
+    val text: String = "",
+    val model: String? = null,
+    val media: List<MediaAttachmentPayload> = emptyList(),
+    val contextItems: List<ContextAttachmentPayload> = emptyList()
+)
+
+@Serializable
+data class ModelOption(
+    val id: String,
+    val label: String,
+    val supportsImages: Boolean = false,
+    val supportedMimeTypes: List<String> = emptyList(),
+    val remainingFraction: Double? = null,
+    val resetTime: String? = null,
+    val tagTitle: String? = null,
+    val tagDescription: String? = null
+)
+
+@Serializable
+data class ModelsResponse(
+    val models: List<ModelOption> = emptyList(),
+    val defaultModel: String? = null
+)
+
+@Serializable
+data class PermissionPresetOption(
+    val id: String,
+    val label: String,
+    val description: String = ""
+)
+
+@Serializable
+data class PermissionSettingsState(
+    val globalPreset: String = "AGENT_PERMISSION_PRESET_DEFAULT",
+    val globalArtifactReviewMode: String? = null,
+    val presets: List<PermissionPresetOption> = emptyList()
+)
+
+@Serializable
+data class UpdatePermissionRequest(
+    val preset: String,
+    val artifactReviewMode: String? = null
+)
+
+@Serializable
+data class ContextCatalogEntry(
+    val type: String,
+    val label: String,
+    val subtitle: String? = null,
+    val uri: String? = null,
+    val content: String? = null
+)
+
+@Serializable
+data class ContextCatalog(
+    val workspaceRoot: String? = null,
+    val supportedMimeTypes: List<String> = emptyList(),
+    val files: List<ContextCatalogEntry> = emptyList(),
+    val directories: List<ContextCatalogEntry> = emptyList(),
+    val skills: List<ContextCatalogEntry> = emptyList(),
+    val rules: List<ContextCatalogEntry> = emptyList(),
+    val workflows: List<ContextCatalogEntry> = emptyList(),
+    val conversations: List<ContextCatalogEntry> = emptyList()
+)
+
+data class DraftAttachment(
+    val id: String,
+    val label: String,
+    val kind: String,
+    val media: MediaAttachmentPayload? = null,
+    val context: ContextAttachmentPayload? = null
 )
 
 @Serializable

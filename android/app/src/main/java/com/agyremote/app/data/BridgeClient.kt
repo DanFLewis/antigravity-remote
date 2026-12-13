@@ -3,13 +3,20 @@ package com.agyremote.app.data
 import com.agyremote.app.model.ApproveRequest
 import com.agyremote.app.model.BridgeEvent
 import com.agyremote.app.model.BridgeStatus
+import com.agyremote.app.model.ContextAttachmentPayload
+import com.agyremote.app.model.ContextCatalog
 import com.agyremote.app.model.ConversationSummary
 import com.agyremote.app.model.ConversationsResponse
 import com.agyremote.app.model.CreateConversationResponse
+import com.agyremote.app.model.MediaAttachmentPayload
+import com.agyremote.app.model.ModelOption
+import com.agyremote.app.model.ModelsResponse
 import com.agyremote.app.model.NormalizedTrajectory
 import com.agyremote.app.model.PairingPayload
+import com.agyremote.app.model.PermissionSettingsState
 import com.agyremote.app.model.SendMessageRequest
 import com.agyremote.app.model.TrajectoryResponse
+import com.agyremote.app.model.UpdatePermissionRequest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,7 +61,7 @@ class BridgeClient(private val scope: CoroutineScope) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
         .build()
 
     private val wsClient = httpClient.newBuilder()
@@ -90,6 +97,15 @@ class BridgeClient(private val scope: CoroutineScope) {
 
     private val _errorBanner = MutableStateFlow<String?>(null)
     val errorBanner: StateFlow<String?> = _errorBanner.asStateFlow()
+
+    private val _models = MutableStateFlow<List<ModelOption>>(emptyList())
+    val models: StateFlow<List<ModelOption>> = _models.asStateFlow()
+
+    private val _defaultModel = MutableStateFlow<String?>(null)
+    val defaultModel: StateFlow<String?> = _defaultModel.asStateFlow()
+
+    private val _permissionSettings = MutableStateFlow<PermissionSettingsState?>(null)
+    val permissionSettings: StateFlow<PermissionSettingsState?> = _permissionSettings.asStateFlow()
 
     fun configure(newPairing: PairingPayload) {
         val changed = pairing != newPairing
@@ -271,9 +287,52 @@ class BridgeClient(private val scope: CoroutineScope) {
         }
         runCatching { fetchStatus() }
         runCatching { fetchConversations() }
+        runCatching { fetchModels() }
+        runCatching { fetchPermissions() }
         activeWatchedId?.let { id ->
             runCatching { fetchTrajectory(id) }
         }
+    }
+
+    suspend fun fetchModels(): ModelsResponse {
+        val cfg = requirePairing()
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/models")
+        return json.decodeFromString<ModelsResponse>(body).also {
+            _models.value = it.models
+            _defaultModel.value = it.defaultModel
+        }
+    }
+
+    suspend fun fetchPermissions(): PermissionSettingsState {
+        val cfg = requirePairing()
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/permissions")
+        return json.decodeFromString<PermissionSettingsState>(body).also {
+            _permissionSettings.value = it
+        }
+    }
+
+    suspend fun updatePermissionPreset(preset: String): PermissionSettingsState {
+        val cfg = requirePairing()
+        val payload = json.encodeToString(UpdatePermissionRequest(preset = preset))
+        val body = executeRequest(cfg.url, cfg.token, "POST", "/api/permissions", payload)
+        return json.decodeFromString<PermissionSettingsState>(body).also {
+            _permissionSettings.value = it
+        }
+    }
+
+    suspend fun fetchContextCatalog(conversationId: String?, query: String = ""): ContextCatalog {
+        val cfg = requirePairing()
+        val params = buildList {
+            if (!conversationId.isNullOrBlank()) {
+                add("conversationId=${URLEncoder.encode(conversationId, "UTF-8")}")
+            }
+            if (query.isNotBlank()) {
+                add("q=${URLEncoder.encode(query, "UTF-8")}")
+            }
+        }
+        val qs = if (params.isEmpty()) "" else "?${params.joinToString("&")}"
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/context$qs")
+        return json.decodeFromString<ContextCatalog>(body)
     }
 
     suspend fun testConnection(candidate: PairingPayload): Result<BridgeStatus> = runCatching {
@@ -329,10 +388,23 @@ class BridgeClient(private val scope: CoroutineScope) {
         return created.id
     }
 
-    suspend fun sendMessage(id: String, text: String): NormalizedTrajectory {
+    suspend fun sendMessage(
+        id: String,
+        text: String,
+        model: String? = null,
+        media: List<MediaAttachmentPayload> = emptyList(),
+        contextItems: List<ContextAttachmentPayload> = emptyList()
+    ): NormalizedTrajectory {
         val cfg = requirePairing()
         val encoded = URLEncoder.encode(id, "UTF-8")
-        val payload = json.encodeToString(SendMessageRequest(text))
+        val payload = json.encodeToString(
+            SendMessageRequest(
+                text = text,
+                model = model,
+                media = media,
+                contextItems = contextItems
+            )
+        )
         val body = executeRequest(cfg.url, cfg.token, "POST", "/api/conversations/$encoded/messages", payload)
         val parsed = json.decodeFromString<TrajectoryResponse>(body)
         if (parsed.seq > lastSeq) lastSeq = parsed.seq

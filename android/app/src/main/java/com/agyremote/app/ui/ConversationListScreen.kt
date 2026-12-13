@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -43,6 +44,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import com.agyremote.app.data.SocketConnectionState
 import com.agyremote.app.model.BridgeStatus
 import com.agyremote.app.model.ConversationSummary
+import com.agyremote.app.model.PermissionSettingsState
 import com.agyremote.app.model.UpdateInfo
 import com.agyremote.app.updater.UpdateUiState
 
@@ -63,12 +69,14 @@ fun ConversationListScreen(
     bridgeStatus: BridgeStatus?,
     conversations: List<ConversationSummary>,
     showArchived: Boolean,
+    permissionSettings: PermissionSettingsState?,
     updateState: UpdateUiState,
     isRefreshing: Boolean,
     errorText: String?,
     onSelectConversation: (String) -> Unit,
     onCreateConversation: () -> Unit,
     onToggleShowArchived: () -> Unit,
+    onChangePermissionPreset: (String) -> Unit,
     onRefresh: () -> Unit,
     onRediscover: () -> Unit,
     onCheckUpdate: () -> Unit,
@@ -77,6 +85,7 @@ fun ConversationListScreen(
     onDismissUpdate: () -> Unit,
     onUnpair: () -> Unit
 ) {
+    var showPermissionSheet by remember { mutableStateOf(false) }
     val archivedCount = conversations.count { it.archived }
     val visibleConversations = if (showArchived) {
         conversations
@@ -118,6 +127,34 @@ fun ConversationListScreen(
                         }
                     },
                     actions = {
+                        if (permissionSettings != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { showPermissionSheet = true }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Shield,
+                                        contentDescription = "Permissions",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = shortPresetLabel(permissionSettings.globalPreset),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
                         IconButton(onClick = onCheckUpdate) {
                             Icon(Icons.Default.SystemUpdate, contentDescription = "Check for App Update")
                         }
@@ -234,6 +271,17 @@ fun ConversationListScreen(
                 }
             }
         }
+    }
+
+    if (showPermissionSheet && permissionSettings != null) {
+        PermissionPickerSheet(
+            settings = permissionSettings,
+            onSelectPreset = { presetId ->
+                onChangePermissionPreset(presetId)
+                showPermissionSheet = false
+            },
+            onDismiss = { showPermissionSheet = false }
+        )
     }
 }
 
