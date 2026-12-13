@@ -269,7 +269,6 @@ private val BULLET_RE = Regex("^(\\s*)[-*+]\\s+(.+)$")
 private val RULE_RE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
 private val ALERT_RE = Regex("^\\[!([A-Z]+)]\\s*(.*)$")
 private val TABLE_SEP_RE = Regex("^\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)+\\|?$")
-private val BARE_URL_RE = Regex("^https?://[^\\s<>()\\[\\]]+")
 
 private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
     val lines = raw.lines()
@@ -421,6 +420,23 @@ private fun parseInlineMarkdown(
     var i = 0
     val n = text.length
 
+    fun appendWebLink(url: String, label: String) {
+        val linkStyle = SpanStyle(
+            color = linkColor,
+            textDecoration = TextDecoration.Underline
+        )
+        withLink(
+            LinkAnnotation.Url(
+                url = url,
+                styles = TextLinkStyles(style = linkStyle)
+            )
+        ) {
+            pushStyle(linkStyle)
+            append(label)
+            pop()
+        }
+    }
+
     while (i < n) {
         // Inline code: `...`
         if (text[i] == '`') {
@@ -452,19 +468,7 @@ private fun parseInlineMarkdown(
                     val label = text.substring(i + 1, closeBracket)
                     val url = text.substring(closeBracket + 2, closeParen).trim()
                     if (url.startsWith("http://") || url.startsWith("https://")) {
-                        withLink(
-                            LinkAnnotation.Url(
-                                url = url,
-                                styles = TextLinkStyles(
-                                    style = SpanStyle(
-                                        color = linkColor,
-                                        textDecoration = TextDecoration.Underline
-                                    )
-                                )
-                            )
-                        ) {
-                            append(label)
-                        }
+                        appendWebLink(url, label)
                     } else {
                         pushStyle(SpanStyle(color = linkColor))
                         append(label)
@@ -477,23 +481,14 @@ private fun parseInlineMarkdown(
         }
 
         // Bare http(s):// URL
-        if ((text[i] == 'h') && (text.startsWith("https://", i) || text.startsWith("http://", i))) {
-            val match = BARE_URL_RE.find(text, i)
-            if (match != null && match.range.first == i) {
-                val url = match.value.trimEnd('.', ',', ';', ':')
-                withLink(
-                    LinkAnnotation.Url(
-                        url = url,
-                        styles = TextLinkStyles(
-                            style = SpanStyle(
-                                color = linkColor,
-                                textDecoration = TextDecoration.Underline
-                            )
-                        )
-                    )
-                ) {
-                    append(url)
-                }
+        if (text[i] == 'h' && (text.startsWith("https://", i) || text.startsWith("http://", i))) {
+            var end = i
+            while (end < n && !text[end].isWhitespace() && text[end] !in "<>()[]") {
+                end++
+            }
+            val url = text.substring(i, end).trimEnd('.', ',', ';', ':')
+            if (url.length > "https://".length) {
+                appendWebLink(url, url)
                 i += url.length
                 continue
             }
