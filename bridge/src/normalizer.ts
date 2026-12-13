@@ -152,6 +152,9 @@ function extractPendingApproval(step: AnyRecord, index: number): PendingApproval
   const filePerm = asRecord(step.filePermission) ?? asRecord(step.codeAction);
   if (filePerm) {
     const filePath =
+      cleanFileUri(
+        asString(asRecord(asRecord(asRecord(filePerm.actionSpec)?.command)?.file)?.absoluteUri)
+      ) ??
       asString(filePerm.absolutePath) ??
       asString(filePerm.filePath) ??
       asString(filePerm.targetFile);
@@ -480,6 +483,7 @@ export function normalizeTrajectory(
 
   return {
     id: cascadeId,
+    trajectoryId: asString(trajectory.trajectoryId) ?? asString(raw.trajectoryId),
     title:
       asString(trajectory.summary) ??
       asString(raw.summary) ??

@@ -181,11 +181,15 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Valid stepIndex is required.' });
           return;
         }
+        const currentTraj =
+          state.getCachedTrajectory(cascadeId) ?? (await state.refreshTrajectory(cascadeId));
         await rpc.handleCascadeUserInteraction({
           cascadeId,
+          trajectoryId: currentTraj.trajectoryId,
           stepIndex,
           approved,
           kind,
+          commandLine: currentTraj.pendingApproval?.commandLine,
           responseText,
         });
         const trajectory = await state.refreshTrajectory(cascadeId);
@@ -204,6 +208,7 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 404, { error: `Route not found: ${req.method} ${url.pathname}` });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    console.error('[bridge] request error:', req.method, url.pathname, message);
     sendJson(res, 502, { error: message });
   }
 });
