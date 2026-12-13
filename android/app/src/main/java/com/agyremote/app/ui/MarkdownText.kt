@@ -38,12 +38,18 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+private data class MdListItem(
+    val indent: Int,
+    val marker: String,
+    val text: String
+)
+
 private sealed interface MdBlock {
     data class Paragraph(val text: String) : MdBlock
     data class Heading(val level: Int, val text: String) : MdBlock
     data class CodeFence(val language: String?, val code: String) : MdBlock
     data class Quote(val lines: List<String>, val alertKind: String? = null) : MdBlock
-    data class ListBlock(val ordered: Boolean, val items: List<Pair<String, String>>) : MdBlock
+    data class ListBlock(val ordered: Boolean, val items: List<MdListItem>) : MdBlock
     data class TableBlock(val rows: List<List<String>>) : MdBlock
     data object Rule : MdBlock
 }
@@ -55,17 +61,20 @@ fun MarkdownBody(
     baseColor: Color = MaterialTheme.colorScheme.onBackground
 ) {
     val blocks = remember(text) { parseMarkdownBlocks(text) }
-    val codeBg = MaterialTheme.colorScheme.surfaceVariant
-    val codeFg = MaterialTheme.colorScheme.primary
+    val codeBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+    val codeFg = MaterialTheme.colorScheme.onSurface
     val linkColor = MaterialTheme.colorScheme.primary
 
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier.fillMaxWidth()
     ) {
-        for (block in blocks) {
+        blocks.forEachIndexed { index, block ->
             when (block) {
                 is MdBlock.Heading -> {
+                    if (index > 0 && block.level <= 3) {
+                        Spacer(Modifier.height(4.dp))
+                    }
                     val style = when (block.level) {
                         1 -> MaterialTheme.typography.titleLarge.copy(fontSize = 19.sp, fontWeight = FontWeight.Bold)
                         2 -> MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold)
@@ -180,24 +189,25 @@ fun MarkdownBody(
 
                 is MdBlock.ListBlock -> {
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        for ((marker, content) in block.items) {
+                        for (item in block.items) {
+                            val startPad = (4 + item.indent * 14).dp
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = 4.dp)
+                                    .padding(start = startPad)
                             ) {
                                 Text(
-                                    text = marker,
+                                    text = item.marker,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.width(if (block.ordered) 24.dp else 16.dp)
+                                    modifier = Modifier.width(if (item.marker.endsWith(".")) 22.dp else 14.dp)
                                 )
                                 SelectionContainer(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = parseInlineMarkdown(content, codeBg, codeFg, linkColor),
+                                        text = parseInlineMarkdown(item.text, codeBg, codeFg, linkColor),
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = baseColor
                                     )
@@ -254,11 +264,12 @@ fun MarkdownBody(
 }
 
 private val HEADING_RE = Regex("^(#{1,4})\\s+(.+)$")
-private val ORDERED_RE = Regex("^\\s*(\\d+\\.)\\s+(.+)$")
-private val BULLET_RE = Regex("^\\s*[-*+]\\s+(.+)$")
+private val ORDERED_RE = Regex("^(\\s*)(\\d+\\.)\\s+(.+)$")
+private val BULLET_RE = Regex("^(\\s*)[-*+]\\s+(.+)$")
 private val RULE_RE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
 private val ALERT_RE = Regex("^\\[!([A-Z]+)]\\s*(.*)$")
 private val TABLE_SEP_RE = Regex("^\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)+\\|?$")
+private val BARE_URL_RE = Regex("^https?://[^\\s<>()\\[\\]]+")
 
 private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
     val lines = raw.lines()
@@ -342,27 +353,34 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
             continue
         }
 
-        // Bullet list
-        if (BULLET_RE.matches(line)) {
-            val items = mutableListOf<Pair<String, String>>()
+        // Mixed or indented list block
+        if (BULLET_RE.matches(line) || ORDERED_RE.matches(line)) {
+            val items = mutableListOf<MdListItem>()
+            val firstOrdered = ORDERED_RE.matches(line)
             while (i < lines.size) {
-                val m = BULLET_RE.matchEntire(lines[i]) ?: break
-                items.add("•" to m.groupValues[1].trim())
-                i++
+                val cur = lines[i]
+                val bMatch = BULLET_RE.matchEntire(cur)
+                val oMatch = ORDERED_RE.matchEntire(cur)
+                if (bMatch != null) {
+                    val indent = (bMatch.groupValues[1].length / 2).coerceAtMost(3)
+                    val bullet = if (indent == 0) "•" else "◦"
+                    items.add(MdListItem(indent, bullet, bMatch.groupValues[2].trim()))
+                    i++
+                } else if (oMatch != null) {
+                    val indent = (oMatch.groupValues[1].length / 2).coerceAtMost(3)
+                    items.add(MdListItem(indent, oMatch.groupValues[2], oMatch.groupValues[3].trim()))
+                    i++
+                } else if (items.isNotEmpty() && cur.startsWith("  ") && cur.trim().isNotEmpty() &&
+                    !cur.trimStart().startsWith("```") && !cur.trimStart().startsWith(">")
+                ) {
+                    val last = items.removeAt(items.lastIndex)
+                    items.add(last.copy(text = "${last.text} ${cur.trim()}"))
+                    i++
+                } else {
+                    break
+                }
             }
-            blocks.add(MdBlock.ListBlock(ordered = false, items = items))
-            continue
-        }
-
-        // Ordered list
-        if (ORDERED_RE.matches(line)) {
-            val items = mutableListOf<Pair<String, String>>()
-            while (i < lines.size) {
-                val m = ORDERED_RE.matchEntire(lines[i]) ?: break
-                items.add(m.groupValues[1] to m.groupValues[2].trim())
-                i++
-            }
-            blocks.add(MdBlock.ListBlock(ordered = true, items = items))
+            blocks.add(MdBlock.ListBlock(ordered = firstOrdered, items = items))
             continue
         }
 
@@ -377,7 +395,8 @@ private fun parseMarkdownBlocks(raw: String): List<MdBlock> {
                 HEADING_RE.matches(curTrim) ||
                 RULE_RE.matches(cur) ||
                 BULLET_RE.matches(cur) ||
-                ORDERED_RE.matches(cur)
+                ORDERED_RE.matches(cur) ||
+                (curTrim.startsWith("|") && i + 1 < lines.size && TABLE_SEP_RE.matches(lines[i + 1].trim()))
             ) {
                 break
             }
@@ -412,10 +431,12 @@ private fun parseInlineMarkdown(
                         fontFamily = FontFamily.Monospace,
                         background = codeBg,
                         color = codeFg,
-                        fontSize = 13.sp
+                        fontSize = 12.5.sp
                     )
                 )
+                append("\u2009")
                 append(text.substring(i + 1, end))
+                append("\u2009")
                 pop()
                 i = end + 1
                 continue
@@ -455,6 +476,41 @@ private fun parseInlineMarkdown(
             }
         }
 
+        // Bare http(s):// URL
+        if ((text[i] == 'h') && (text.startsWith("https://", i) || text.startsWith("http://", i))) {
+            val match = BARE_URL_RE.find(text, i)
+            if (match != null && match.range.first == i) {
+                val url = match.value.trimEnd('.', ',', ';', ':')
+                withLink(
+                    LinkAnnotation.Url(
+                        url = url,
+                        styles = TextLinkStyles(
+                            style = SpanStyle(
+                                color = linkColor,
+                                textDecoration = TextDecoration.Underline
+                            )
+                        )
+                    )
+                ) {
+                    append(url)
+                }
+                i += url.length
+                continue
+            }
+        }
+
+        // Bold + Italic: ***...***
+        if (i + 2 < n && text[i] == '*' && text[i + 1] == '*' && text[i + 2] == '*') {
+            val end = text.indexOf("***", i + 3)
+            if (end > i + 3) {
+                pushStyle(SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic))
+                append(parseInlineMarkdown(text.substring(i + 3, end), codeBg, codeFg, linkColor))
+                pop()
+                i = end + 3
+                continue
+            }
+        }
+
         // Bold: **...** or __...__
         if (i + 1 < n && ((text[i] == '*' && text[i + 1] == '*') || (text[i] == '_' && text[i + 1] == '_'))) {
             val delim = text.substring(i, i + 2)
@@ -484,6 +540,21 @@ private fun parseInlineMarkdown(
         if (text[i] == '*' && (i + 1 >= n || text[i + 1] != '*')) {
             val end = text.indexOf('*', i + 1)
             if (end > i + 1 && !text.substring(i + 1, end).contains('\n')) {
+                pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
+                append(text.substring(i + 1, end))
+                pop()
+                i = end + 1
+                continue
+            }
+        }
+
+        // Italic: _..._ (only when bounded outside identifiers, so snake_case isn't affected)
+        if (text[i] == '_' && (i == 0 || !text[i - 1].isLetterOrDigit()) && (i + 1 < n && text[i + 1] != '_')) {
+            val end = text.indexOf('_', i + 1)
+            if (end > i + 1 &&
+                (end + 1 >= n || !text[end + 1].isLetterOrDigit()) &&
+                !text.substring(i + 1, end).contains('\n')
+            ) {
                 pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
                 append(text.substring(i + 1, end))
                 pop()
