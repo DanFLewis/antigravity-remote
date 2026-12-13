@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import qrcode from 'qrcode-terminal';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ConnectRpcClient } from './connectrpc.js';
+import { WebPushManager, type PushSubscriptionRecord } from './push.js';
 import { BridgeStateManager } from './state.js';
 import { getLocalUpdateInfo, streamUpdateApk, syncUpdateFromGitHub } from './updates.js';
 import type {
@@ -283,9 +284,57 @@ function isAuthorized(req: http.IncomingMessage, url: URL, expectedToken: string
 const token = loadOrCreateToken();
 const rpc = new ConnectRpcClient();
 const state = new BridgeStateManager(rpc);
+const push = new WebPushManager();
+
+const PWA_DIR = path.resolve(__dirname, '..', 'pwa');
+const PWA_ASSETS: Record<
+  string,
+  { file: string; contentType: string; extraHeaders?: Record<string, string> }
+> = {
+  '/': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
+  '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
+  '/styles.css': { file: 'styles.css', contentType: 'text/css; charset=utf-8' },
+  '/app.js': { file: 'app.js', contentType: 'text/javascript; charset=utf-8' },
+  '/markdown.js': { file: 'markdown.js', contentType: 'text/javascript; charset=utf-8' },
+  '/manifest.webmanifest': {
+    file: 'manifest.webmanifest',
+    contentType: 'application/manifest+json; charset=utf-8',
+  },
+  '/sw.js': {
+    file: 'sw.js',
+    contentType: 'text/javascript; charset=utf-8',
+    extraHeaders: { 'Service-Worker-Allowed': '/' },
+  },
+  '/icon.svg': { file: 'icon.svg', contentType: 'image/svg+xml' },
+  '/icon-192.png': { file: 'icon-192.png', contentType: 'image/png' },
+  '/icon-512.png': { file: 'icon-512.png', contentType: 'image/png' },
+  '/apple-touch-icon.png': { file: 'apple-touch-icon.png', contentType: 'image/png' },
+};
+
+function servePwaAsset(pathname: string, res: http.ServerResponse): boolean {
+  const entry = PWA_ASSETS[pathname];
+  if (!entry) return false;
+  const fullPath = path.join(PWA_DIR, entry.file);
+  if (!fs.existsSync(fullPath)) return false;
+
+  const data = fs.readFileSync(fullPath);
+  res.writeHead(200, {
+    'Content-Type': entry.contentType,
+    'Content-Length': data.length,
+    'Cache-Control': entry.contentType.startsWith('image/') ? 'public, max-age=3600' : 'no-cache',
+    ...(entry.extraHeaders ?? {}),
+  });
+  res.end(data);
+  return true;
+}
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+
+  // Static PWA shell assets (no conversation/sensitive data; all API/WS routes stay Bearer-protected)
+  if ((req.method === 'GET' || req.method === 'HEAD') && servePwaAsset(url.pathname, res)) {
+    return;
+  }
 
   // Basic health probe (unauthenticated, returns no sensitive data)
   if (req.method === 'GET' && url.pathname === '/health') {
@@ -329,6 +378,55 @@ const server = http.createServer(async (req, res) => {
     // GET /api/update/apk (stream staged APK binary to Android client)
     if (req.method === 'GET' && url.pathname === '/api/update/apk') {
       await streamUpdateApk(res);
+      return;
+    }
+
+    // Web Push endpoints (iOS Home Screen PWA + desktop/Android browsers)
+    if (req.method === 'GET' && url.pathname === '/api/push/vapid-key') {
+      sendJson(res, 200, push.getPublicInfo());
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/push/subscribe') {
+      const body = await readJsonBody(req);
+      const keys =
+        body.keys && typeof body.keys === 'object'
+          ? (body.keys as Record<string, unknown>)
+          : {};
+      const sub: PushSubscriptionRecord = {
+        endpoint: typeof body.endpoint === 'string' ? body.endpoint : '',
+        expirationTime:
+          typeof body.expirationTime === 'number' || body.expirationTime === null
+            ? body.expirationTime
+            : null,
+        keys: {
+          p256dh: typeof keys.p256dh === 'string' ? keys.p256dh : '',
+          auth: typeof keys.auth === 'string' ? keys.auth : '',
+        },
+        userAgent: typeof body.userAgent === 'string' ? body.userAgent : undefined,
+      };
+      try {
+        sendJson(res, 200, push.subscribe(sub));
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/push/unsubscribe') {
+      const body = await readJsonBody(req);
+      const endpoint = typeof body.endpoint === 'string' ? body.endpoint : '';
+      sendJson(res, 200, push.unsubscribe(endpoint));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/push/test') {
+      const result = await push.notifyAll({
+        title: 'Antigravity Remote',
+        body: `Push alerts connected to ${os.hostname()}.`,
+        tag: 'test-push',
+      });
+      sendJson(res, 200, { ok: true, ...result });
       return;
     }
 
@@ -762,7 +860,7 @@ wss.on('connection', (rawWs: WebSocket, _req: http.IncomingMessage, url: URL) =>
   });
 });
 
-// Broadcast state events to connected Android clients
+// Broadcast state events to connected Android/PWA clients + Web Push subscribers
 state.on('event', (event: BridgeEvent) => {
   const encoded = event.type === 'conversations_updated' ? null : JSON.stringify(event);
   for (const client of clients) {
@@ -777,6 +875,27 @@ state.on('event', (event: BridgeEvent) => {
     } else if (encoded) {
       client.send(encoded);
     }
+  }
+
+  if (event.type === 'approval_required') {
+    void push
+      .notifyAll({
+        title: 'Approval Needed',
+        body: event.message ?? 'Your desktop agent is waiting for approval.',
+        tag: `approval-${event.conversationId ?? 'global'}`,
+        conversationId: event.conversationId,
+        urgent: true,
+      })
+      .catch(() => undefined);
+  } else if (event.type === 'turn_completed') {
+    void push
+      .notifyAll({
+        title: 'Agent Finished',
+        body: event.message ?? 'Your desktop agent finished its turn.',
+        tag: `done-${event.conversationId ?? 'global'}`,
+        conversationId: event.conversationId,
+      })
+      .catch(() => undefined);
   }
 });
 
@@ -796,6 +915,7 @@ const heartbeatInterval = setInterval(() => {
 server.listen(PORT, HOST, () => {
   const addrs = detectReachableAddresses();
   const baseUrl = `http://${addrs.preferred}:${PORT}`;
+  const pwaBaseUrl = (process.env.BRIDGE_PWA_URL?.trim() || baseUrl).replace(/\/+$/, '');
   const pairing: PairingPayload = {
     url: baseUrl,
     token,
@@ -812,6 +932,10 @@ server.listen(PORT, HOST, () => {
   if (addrs.lan.length > 0) {
     console.log(`LAN URL(s):    ${addrs.lan.map((ip) => `http://${ip}:${PORT}`).join(', ')}`);
   }
+  console.log(`Web / iOS PWA: ${pwaBaseUrl}/#token=${token}`);
+  console.log(
+    `Tip (iOS Push): Run "tailscale serve --bg ${PORT}" or "cloudflared tunnel --url http://localhost:${PORT}" for HTTPS, then Safari -> Share -> Add to Home Screen.`
+  );
   console.log(`Auth Token:    ${token}`);
   console.log('\nScan this QR code in the Antigravity Remote Android app:\n');
   qrcode.generate(JSON.stringify(pairing), { small: true });

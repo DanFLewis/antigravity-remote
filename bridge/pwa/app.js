@@ -1,0 +1,1546 @@
+import { escapeHtml, renderMarkdown } from './markdown.js';
+
+const STORAGE_KEY = 'antigravity_remote_pwa_v1';
+
+// SVG icon helpers (clean inline vectors, zero external dependencies)
+const ICONS = {
+  back: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>`,
+  refresh: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`,
+  plus: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`,
+  send: `<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>`,
+  stop: `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`,
+  shield: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
+  bell: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>`,
+  bellOff: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13.73 21a2 2 0 0 1-3.46 0"/><path d="M18.63 13A17.89 17.89 0 0 1 18 8"/><path d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14"/><path d="M18 8a6 6 0 0 0-9.33-5"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`,
+  logout: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`,
+  chevron: `<svg class="trace-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`,
+  spark: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/></svg>`,
+  close: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>`,
+};
+
+const state = {
+  baseUrl: window.location.origin,
+  token: '',
+  connected: false,
+  showDisconnectBanner: false,
+  lastError: null,
+  status: null,
+  seq: 0,
+  includeArchived: false,
+  conversations: [],
+  activeChatId: null,
+  trajectory: null,
+  models: [],
+  selectedModel: null,
+  permissions: null,
+  pushSupported: 'serviceWorker' in navigator && 'PushManager' in window && window.isSecureContext,
+  pushSubscribed: false,
+  pushEndpoint: null,
+  draftText: '',
+  pendingMedia: [],
+  pendingContext: [],
+  sending: false,
+  approving: false,
+  approvalResponse: '',
+  openGroups: new Set(),
+  expandedSteps: new Set(),
+  modal: null, // 'permissions' | 'models' | 'context' | 'push' | 'disconnect' | null
+  contextTab: 'files',
+  contextQuery: '',
+  contextCatalog: null,
+  contextLoading: false,
+  snippetLabel: '',
+  snippetContent: '',
+};
+
+let ws = null;
+let wsGen = 0;
+let reconnectTimer = null;
+let disconnectBannerTimer = null;
+let swRegistration = null;
+let contextSearchTimer = null;
+
+const appEl = document.getElementById('app');
+const modalRoot = document.getElementById('modal-root');
+const toastRoot = document.getElementById('toast-root');
+
+function showToast(message) {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = message;
+  toastRoot.appendChild(el);
+  setTimeout(() => {
+    el.remove();
+  }, 2800);
+}
+
+function loadConfig() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+    if (typeof saved.token === 'string') state.token = saved.token;
+    if (typeof saved.baseUrl === 'string' && saved.baseUrl.trim()) {
+      state.baseUrl = saved.baseUrl.replace(/\/+$/, '');
+    }
+    if (typeof saved.includeArchived === 'boolean') {
+      state.includeArchived = saved.includeArchived;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+
+  // Check URL hash (#token=...) or query (?token=..., ?chat=...)
+  const url = new URL(window.location.href);
+  const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
+  const tokenFromHash = hashParams.get('token');
+  const tokenFromQuery = url.searchParams.get('token');
+  const chatFromQuery = url.searchParams.get('chat');
+
+  if (tokenFromHash || tokenFromQuery) {
+    state.token = (tokenFromHash || tokenFromQuery || '').trim();
+    state.baseUrl = window.location.origin;
+    saveConfig();
+    url.hash = '';
+    url.searchParams.delete('token');
+    window.history.replaceState({}, '', url.pathname + url.search);
+  }
+  if (chatFromQuery) {
+    state.activeChatId = chatFromQuery;
+  }
+}
+
+function saveConfig() {
+  try {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        baseUrl: state.baseUrl,
+        token: state.token,
+        includeArchived: state.includeArchived,
+      })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+async function apiFetch(pathname, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (state.token) {
+    headers.set('Authorization', `Bearer ${state.token}`);
+  }
+  if (options.body && typeof options.body === 'string' && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(`${state.baseUrl}${pathname}`, {
+    ...options,
+    headers,
+  });
+  if (res.status === 401) {
+    state.lastError = 'Invalid or expired bridge token.';
+    disconnectBridge(false);
+    throw new Error('Unauthorized (401)');
+  }
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const errJson = await res.json();
+      if (errJson?.error) msg = errJson.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return res.json();
+}
+
+function disconnectBridge(clearSaved = true) {
+  wsGen += 1;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  if (disconnectBannerTimer) clearTimeout(disconnectBannerTimer);
+  if (ws) {
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+    ws = null;
+  }
+  state.connected = false;
+  state.showDisconnectBanner = false;
+  if (clearSaved) {
+    state.token = '';
+    state.activeChatId = null;
+    state.trajectory = null;
+    state.conversations = [];
+    state.modal = null;
+    saveConfig();
+  }
+  render();
+}
+
+function scheduleReconnect() {
+  if (!state.token) return;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    connectWebSocket();
+  }, 2000);
+}
+
+function connectWebSocket() {
+  if (!state.token) return;
+  const gen = ++wsGen;
+  if (ws) {
+    try {
+      ws.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  const wsBase = state.baseUrl.replace(/^http/i, 'ws');
+  const params = new URLSearchParams({
+    token: state.token,
+    sinceSeq: String(state.seq || 0),
+    includeArchived: String(Boolean(state.includeArchived)),
+  });
+
+  const socket = new WebSocket(`${wsBase}/ws?${params.toString()}`);
+  ws = socket;
+
+  socket.onopen = () => {
+    if (gen !== wsGen) return;
+    state.connected = true;
+    state.showDisconnectBanner = false;
+    state.lastError = null;
+    if (disconnectBannerTimer) {
+      clearTimeout(disconnectBannerTimer);
+      disconnectBannerTimer = null;
+    }
+    if (state.activeChatId) {
+      socket.send(JSON.stringify({ type: 'watch', conversationId: state.activeChatId }));
+    }
+    render();
+  };
+
+  socket.onmessage = (ev) => {
+    if (gen !== wsGen) return;
+    try {
+      const msg = JSON.parse(ev.data);
+      handleBridgeEvent(msg);
+    } catch {
+      // ignore malformed messages
+    }
+  };
+
+  socket.onclose = () => {
+    if (gen !== wsGen) return;
+    state.connected = false;
+    if (!disconnectBannerTimer) {
+      disconnectBannerTimer = setTimeout(() => {
+        if (!state.connected && state.token) {
+          state.showDisconnectBanner = true;
+          render();
+        }
+      }, 4000);
+    }
+    scheduleReconnect();
+  };
+
+  socket.onerror = () => {
+    // onclose will handle reconnect
+  };
+}
+
+function handleBridgeEvent(ev) {
+  if (typeof ev.seq === 'number' && ev.seq > state.seq) {
+    state.seq = ev.seq;
+  }
+
+  switch (ev.type) {
+    case 'hello':
+      if (ev.status) state.status = ev.status;
+      if (Array.isArray(ev.conversations)) state.conversations = ev.conversations;
+      if (state.activeChatId) {
+        void refreshActiveChat(false);
+      }
+      render();
+      break;
+    case 'status':
+      if (ev.status) state.status = ev.status;
+      render();
+      break;
+    case 'conversations_updated':
+      if (Array.isArray(ev.conversations)) {
+        state.conversations = ev.conversations;
+        render();
+      }
+      break;
+    case 'trajectory_updated':
+      if (ev.conversationId && ev.conversationId === state.activeChatId && ev.trajectory) {
+        const shouldScroll = isNearBottom();
+        state.trajectory = ev.trajectory;
+        render();
+        if (shouldScroll) scrollChatToBottom();
+      }
+      break;
+    case 'approval_required':
+      if (ev.message) showToast(ev.message);
+      if (ev.conversationId && ev.conversationId === state.activeChatId) {
+        void refreshActiveChat(false);
+      }
+      break;
+    case 'turn_completed':
+      if (ev.message && ev.conversationId !== state.activeChatId) {
+        showToast(ev.message);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+async function bootstrapData() {
+  if (!state.token) return;
+  connectWebSocket();
+  try {
+    const [statusData, convData, permData, modelData] = await Promise.allSettled([
+      apiFetch('/api/status'),
+      apiFetch(`/api/conversations?includeArchived=${state.includeArchived ? 'true' : 'false'}`),
+      apiFetch('/api/permissions'),
+      apiFetch('/api/models'),
+    ]);
+
+    if (statusData.status === 'fulfilled') state.status = statusData.value;
+    if (convData.status === 'fulfilled' && Array.isArray(convData.value.conversations)) {
+      state.conversations = convData.value.conversations;
+      if (typeof convData.value.seq === 'number') state.seq = Math.max(state.seq, convData.value.seq);
+    }
+    if (permData.status === 'fulfilled') state.permissions = permData.value;
+    if (modelData.status === 'fulfilled' && Array.isArray(modelData.value.models)) {
+      state.models = modelData.value.models;
+      if (!state.selectedModel && modelData.value.defaultModel) {
+        state.selectedModel = modelData.value.defaultModel;
+      }
+    }
+
+    if (state.activeChatId) {
+      await refreshActiveChat(true);
+    }
+  } catch (err) {
+    state.lastError = err instanceof Error ? err.message : String(err);
+  }
+  render();
+}
+
+async function refreshConversations() {
+  try {
+    const data = await apiFetch(
+      `/api/conversations?includeArchived=${state.includeArchived ? 'true' : 'false'}`
+    );
+    if (Array.isArray(data.conversations)) {
+      state.conversations = data.conversations;
+    }
+    render();
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Refresh failed');
+  }
+}
+
+async function openChat(id) {
+  state.activeChatId = id;
+  state.trajectory = null;
+  state.openGroups.clear();
+  state.expandedSteps.clear();
+  state.approvalResponse = '';
+  render();
+
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'watch', conversationId: id }));
+  }
+  await refreshActiveChat(true);
+}
+
+async function refreshActiveChat(scrollBottom = false) {
+  if (!state.activeChatId) return;
+  try {
+    const data = await apiFetch(`/api/conversations/${encodeURIComponent(state.activeChatId)}`);
+    if (data.trajectory) {
+      state.trajectory = data.trajectory;
+      if (!state.selectedModel && data.trajectory.activeModel) {
+        state.selectedModel = data.trajectory.activeModel;
+      }
+      render();
+      if (scrollBottom) {
+        requestAnimationFrame(() => scrollChatToBottom());
+      }
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to load chat');
+  }
+}
+
+async function createNewChat() {
+  try {
+    const res = await apiFetch('/api/conversations', { method: 'POST', body: '{}' });
+    if (res.id) {
+      await openChat(res.id);
+    } else {
+      await refreshConversations();
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not start chat');
+  }
+}
+
+async function sendMessage() {
+  if (!state.activeChatId || state.sending) return;
+  const text = state.draftText.trim();
+  if (!text && state.pendingMedia.length === 0 && state.pendingContext.length === 0) return;
+
+  state.sending = true;
+  render();
+
+  try {
+    const payload = {
+      text,
+      model: state.selectedModel || undefined,
+      media: state.pendingMedia.length > 0 ? state.pendingMedia : undefined,
+      contextItems: state.pendingContext.length > 0 ? state.pendingContext : undefined,
+    };
+    const res = await apiFetch(
+      `/api/conversations/${encodeURIComponent(state.activeChatId)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+    state.draftText = '';
+    state.pendingMedia = [];
+    state.pendingContext = [];
+    if (res.trajectory) state.trajectory = res.trajectory;
+    render();
+    requestAnimationFrame(() => scrollChatToBottom());
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to send message');
+  } finally {
+    state.sending = false;
+    render();
+  }
+}
+
+async function respondApproval(approved) {
+  const approval = state.trajectory?.pendingApproval;
+  if (!state.activeChatId || !approval || state.approving) return;
+
+  state.approving = true;
+  render();
+  try {
+    const res = await apiFetch(
+      `/api/conversations/${encodeURIComponent(state.activeChatId)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          stepIndex: approval.stepIndex,
+          approved,
+          kind: approval.kind,
+          responseText: state.approvalResponse.trim() || undefined,
+        }),
+      }
+    );
+    state.approvalResponse = '';
+    if (res.trajectory) state.trajectory = res.trajectory;
+    showToast(approved ? 'Approved' : 'Denied');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Approval failed');
+  } finally {
+    state.approving = false;
+    render();
+  }
+}
+
+async function cancelGeneration() {
+  if (!state.activeChatId) return;
+  try {
+    const res = await apiFetch(
+      `/api/conversations/${encodeURIComponent(state.activeChatId)}/cancel`,
+      { method: 'POST', body: '{}' }
+    );
+    if (res.trajectory) state.trajectory = res.trajectory;
+    showToast('Cancelled');
+    render();
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Cancel failed');
+  }
+}
+
+async function updatePermissionPreset(presetId) {
+  try {
+    const updated = await apiFetch('/api/permissions', {
+      method: 'POST',
+      body: JSON.stringify({ preset: presetId }),
+    });
+    state.permissions = updated;
+    state.modal = null;
+    showToast(`Permission mode: ${currentPresetLabel()}`);
+    render();
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to update permissions');
+  }
+}
+
+async function loadContextCatalog(query = '') {
+  state.contextLoading = true;
+  renderModal();
+  try {
+    const params = new URLSearchParams();
+    if (state.activeChatId) params.set('conversationId', state.activeChatId);
+    if (query.trim()) params.set('q', query.trim());
+    state.contextCatalog = await apiFetch(`/api/context?${params.toString()}`);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to load context');
+  } finally {
+    state.contextLoading = false;
+    renderModal();
+  }
+}
+
+// Service Worker & Web Push helpers
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = window.atob(base64);
+  const output = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    output[i] = raw.charCodeAt(i);
+  }
+  return output;
+}
+
+async function initServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    swRegistration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event.data?.type === 'open_chat' && event.data.conversationId) {
+        void openChat(event.data.conversationId);
+      }
+    });
+
+    if (state.pushSupported && swRegistration.pushManager) {
+      const existing = await swRegistration.pushManager.getSubscription();
+      state.pushSubscribed = Boolean(existing);
+      state.pushEndpoint = existing?.endpoint ?? null;
+      render();
+    }
+  } catch {
+    // SW registration optional over plain HTTP
+  }
+}
+
+async function enableWebPush() {
+  if (!state.pushSupported || !swRegistration?.pushManager) {
+    showToast('Web Push requires HTTPS + Add to Home Screen on iOS.');
+    return;
+  }
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') {
+      showToast('Notification permission denied.');
+      return;
+    }
+    const { publicKey } = await apiFetch('/api/push/vapid-key');
+    const sub = await swRegistration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey),
+    });
+    const json = sub.toJSON();
+    await apiFetch('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({
+        endpoint: json.endpoint,
+        expirationTime: json.expirationTime ?? null,
+        keys: json.keys,
+        userAgent: navigator.userAgent,
+      }),
+    });
+    state.pushSubscribed = true;
+    state.pushEndpoint = json.endpoint;
+    showToast('Push notifications enabled!');
+    render();
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not enable push');
+  }
+}
+
+async function disableWebPush() {
+  try {
+    const sub = await swRegistration?.pushManager?.getSubscription();
+    const endpoint = sub?.endpoint || state.pushEndpoint;
+    if (sub) await sub.unsubscribe();
+    if (endpoint) {
+      await apiFetch('/api/push/unsubscribe', {
+        method: 'POST',
+        body: JSON.stringify({ endpoint }),
+      });
+    }
+    state.pushSubscribed = false;
+    state.pushEndpoint = null;
+    showToast('Push notifications disabled.');
+    render();
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to disable push');
+  }
+}
+
+async function sendTestPush() {
+  try {
+    const res = await apiFetch('/api/push/test', { method: 'POST', body: '{}' });
+    showToast(`Test push sent (${res.sent} delivered)`);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Test push failed');
+  }
+}
+
+// Helpers for UI formatting
+function formatRelativeTime(iso) {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  return `${Math.floor(diffSec / 86400)}d`;
+}
+
+function shortWorkspace(uri) {
+  if (!uri) return '';
+  const cleaned = uri.replace(/^file:\/\/\/?/i, '').replace(/\\/g, '/');
+  const parts = cleaned.split('/').filter(Boolean);
+  return parts[parts.length - 1] || cleaned;
+}
+
+function currentPresetLabel() {
+  if (!state.permissions) return 'Permissions';
+  const found = state.permissions.presets?.find((p) => p.id === state.permissions.globalPreset);
+  return found?.label || 'Default';
+}
+
+function currentModelLabel() {
+  if (state.selectedModel) {
+    const found = state.models.find((m) => m.id === state.selectedModel);
+    if (found) return found.label;
+  }
+  if (state.trajectory?.activeModelLabel) return state.trajectory.activeModelLabel;
+  return 'Default model';
+}
+
+function groupSteps(steps) {
+  const items = [];
+  let traceBuf = [];
+
+  const flushTraces = () => {
+    if (traceBuf.length === 0) return;
+    items.push({ type: 'trace_group', steps: traceBuf, id: `g-${traceBuf[0].index}` });
+    traceBuf = [];
+  };
+
+  for (const step of steps || []) {
+    if (step.kind === 'user' || step.kind === 'assistant') {
+      flushTraces();
+      items.push({ type: step.kind, step });
+    } else {
+      traceBuf.push(step);
+    }
+  }
+  flushTraces();
+  return items;
+}
+
+function summarizeTraceGroup(steps) {
+  let commands = 0;
+  let edits = 0;
+  let reads = 0;
+  let thoughts = 0;
+
+  for (const s of steps) {
+    if (s.kind === 'command') commands += 1;
+    else if (s.kind === 'file_diff') edits += 1;
+    else if (s.kind === 'thinking') thoughts += 1;
+    else reads += 1;
+  }
+
+  const parts = [];
+  if (commands > 0) parts.push(`Executed ${commands} ${commands === 1 ? 'command' : 'commands'}`);
+  if (edits > 0) parts.push(`Edited ${edits} ${edits === 1 ? 'file' : 'files'}`);
+  if (reads > 0) parts.push(`Used ${reads} ${reads === 1 ? 'tool' : 'tools'}`);
+  if (thoughts > 0 && parts.length === 0) {
+    parts.push(thoughts === 1 ? 'Thought' : `Thought (${thoughts} steps)`);
+  }
+  return parts.length > 0 ? parts.join(' • ') : `Worked (${steps.length} steps)`;
+}
+
+function renderDiffHtml(diff) {
+  return String(diff)
+    .split('\n')
+    .map((line) => {
+      const esc = escapeHtml(line);
+      if (line.startsWith('+') && !line.startsWith('+++')) {
+        return `<span class="diff-line-add">${esc}</span>`;
+      }
+      if (line.startsWith('-') && !line.startsWith('---')) {
+        return `<span class="diff-line-del">${esc}</span>`;
+      }
+      if (line.startsWith('@@')) {
+        return `<span class="diff-line-hunk">${esc}</span>`;
+      }
+      return `${esc}\n`;
+    })
+    .join('');
+}
+
+function isNearBottom() {
+  const scroller = document.getElementById('chat-scroll');
+  if (!scroller) return true;
+  return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+}
+
+function scrollChatToBottom() {
+  const scroller = document.getElementById('chat-scroll');
+  if (scroller) {
+    scroller.scrollTop = scroller.scrollHeight;
+  }
+}
+
+function renderPairingView() {
+  const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
+  return `
+    <div class="scroll-body">
+      <div class="pairing-wrap">
+        <div class="pairing-brand">
+          <img src="/icon-192.png" alt="Antigravity Remote" />
+          <h1>Antigravity Remote</h1>
+          <p>Connect to your local desktop Antigravity bridge over Tailscale or LAN.</p>
+        </div>
+
+        ${state.lastError ? `<div class="banner error" style="border-radius:10px;">${escapeHtml(state.lastError)}</div>` : ''}
+
+        <form id="pairing-form" class="card">
+          <div class="field">
+            <label for="pair-url">Bridge URL</label>
+            <input id="pair-url" class="input" type="url" value="${escapeHtml(state.baseUrl)}" placeholder="https://your-pc.tailnet.ts.net" required />
+          </div>
+          <div class="field">
+            <label for="pair-token">Auth Token</label>
+            <input id="pair-token" class="input" type="password" value="${escapeHtml(state.token)}" placeholder="Paste token from bridge terminal" autocomplete="off" required />
+          </div>
+          <button type="submit" class="primary-btn">Connect</button>
+        </form>
+
+        <div class="card" style="font-size:12.5px; color:var(--text-muted);">
+          <strong style="color:var(--text);">Quick Tip${isIos ? ' (iPhone / iPad)' : ''}:</strong>
+          <p style="margin:6px 0 0;">
+            Open the <code>Web / iOS PWA</code> link printed by your bridge daemon to pair automatically.
+            ${isIos ? 'For full-screen mode and lock-screen push alerts, serve over HTTPS with <code>tailscale serve --bg 4780</code> and tap <strong>Share → Add to Home Screen</strong>.' : ''}
+          </p>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderConversationListView() {
+  const hostName = state.status?.hostName || 'Desktop Bridge';
+  const lsConnected = Boolean(state.status?.connected);
+  const dotClass = !state.connected ? 'disconnected' : lsConnected ? 'connected' : 'waiting_for_approval';
+
+  const cardsHtml =
+    state.conversations.length === 0
+      ? `<div class="empty-state">${lsConnected ? 'No conversations yet. Tap + to start one.' : 'Waiting for Antigravity Desktop Language Server…'}</div>`
+      : state.conversations
+          .map((c) => {
+            const wsName = shortWorkspace(c.workspace);
+            return `
+              <button type="button" class="conv-card ${c.hasPendingApproval ? 'has-approval' : ''}" data-open-chat="${escapeHtml(c.id)}">
+                <div class="conv-card-header">
+                  <span class="status-dot ${escapeHtml(c.status)}"></span>
+                  <span class="conv-card-title">${escapeHtml(c.title || 'Untitled Chat')}</span>
+                  <span class="conv-card-time">${escapeHtml(formatRelativeTime(c.updatedAt))}</span>
+                </div>
+                <div class="conv-card-meta">
+                  ${c.hasPendingApproval ? `<span class="badge approval">Approval Needed</span>` : ''}
+                  ${c.status === 'running' ? `<span class="badge running">Running</span>` : ''}
+                  ${wsName ? `<span class="badge">${escapeHtml(wsName)}</span>` : ''}
+                  <span>${c.stepCount} steps</span>
+                  ${c.archived ? `<span class="badge">Archived</span>` : ''}
+                </div>
+              </button>
+            `;
+          })
+          .join('');
+
+  return `
+    <header class="topbar">
+      <div class="topbar-title-wrap">
+        <span class="status-dot ${dotClass}"></span>
+        <div style="min-width:0;">
+          <div class="topbar-title">Antigravity Remote</div>
+          <div class="topbar-subtitle">${escapeHtml(hostName)}${lsConnected ? '' : ' • Waiting for LS'}</div>
+        </div>
+      </div>
+      <button type="button" class="pill-btn" data-open-modal="permissions" title="Permission mode">
+        ${ICONS.shield}<span>${escapeHtml(currentPresetLabel())}</span>
+      </button>
+      <button type="button" class="icon-btn ${state.pushSubscribed ? 'active' : ''}" data-open-modal="push" title="Push notifications">
+        ${state.pushSubscribed ? ICONS.bell : ICONS.bellOff}
+      </button>
+      <button type="button" class="icon-btn" id="btn-refresh-list" title="Refresh">${ICONS.refresh}</button>
+      <button type="button" class="icon-btn danger" data-open-modal="disconnect" title="Disconnect">${ICONS.logout}</button>
+    </header>
+
+    ${
+      state.showDisconnectBanner
+        ? `<div class="banner warn"><span>Bridge reconnecting…</span><button type="button" class="secondary-btn" id="btn-retry-ws" style="height:26px;font-size:12px;">Retry</button></div>`
+        : ''
+    }
+
+    <div class="scroll-body">
+      <div class="list-toolbar">
+        <span style="font-size:12.5px; color:var(--text-muted); font-weight:500;">
+          Conversations (${state.conversations.length})
+        </span>
+        <button type="button" class="pill-btn ${state.includeArchived ? 'active' : ''}" id="btn-toggle-archived">
+          ${state.includeArchived ? 'Showing Archived' : 'Hide Archived'}
+        </button>
+      </div>
+      <div class="conv-list">${cardsHtml}</div>
+    </div>
+
+    <button type="button" class="fab" id="btn-new-chat" title="New conversation">${ICONS.plus}</button>
+  `;
+}
+
+function renderTraceItem(step) {
+  const stepKey = String(step.index);
+  const expanded = state.expandedSteps.has(stepKey);
+  const title = step.title || step.filePath || step.commandLine || step.kind;
+
+  const statsHtml =
+    step.diffAdditions || step.diffDeletions
+      ? `<span class="diff-stats">
+           ${step.diffAdditions ? `<span class="diff-add">+${step.diffAdditions}</span>` : ''}
+           ${step.diffDeletions ? `<span class="diff-del">-${step.diffDeletions}</span>` : ''}
+         </span>`
+      : '';
+
+  let detailHtml = '';
+  if (step.thinking) {
+    detailHtml += `<div class="md" style="color:var(--text-muted);font-size:13px;">${renderMarkdown(step.thinking)}</div>`;
+  }
+  if (step.commandLine) {
+    detailHtml += `<div class="cmd-box">$ ${escapeHtml(step.commandLine)}</div>`;
+  }
+  if (step.commandOutput) {
+    detailHtml += `<div class="cmd-box" style="color:var(--text-muted);">${escapeHtml(step.commandOutput.slice(0, 6000))}</div>`;
+  }
+  if (step.diff) {
+    detailHtml += `<div class="diff-box">${renderDiffHtml(step.diff.slice(0, 12000))}</div>`;
+  }
+  if (!step.thinking && !step.commandLine && !step.diff && step.content) {
+    detailHtml += `<div class="md" style="color:var(--text-muted);font-size:13px;">${renderMarkdown(step.content.slice(0, 6000))}</div>`;
+  }
+
+  return `
+    <div class="trace-item ${expanded ? 'expanded' : ''}">
+      <div class="trace-item-head" data-toggle-step="${stepKey}">
+        <span class="trace-item-title">${escapeHtml(title)}</span>
+        ${statsHtml}
+      </div>
+      ${detailHtml ? `<div class="trace-item-detail">${detailHtml}</div>` : ''}
+    </div>
+  `;
+}
+
+function renderChatView() {
+  const traj = state.trajectory;
+  const summary = state.conversations.find((c) => c.id === state.activeChatId);
+  const title = traj?.title || summary?.title || 'Conversation';
+  const status = traj?.status || summary?.status || 'idle';
+  const grouped = groupSteps(traj?.steps || []);
+  const pending = traj?.pendingApproval;
+
+  const messagesHtml = !traj
+    ? `<div class="empty-state">Loading trajectory…</div>`
+    : grouped.length === 0
+      ? `<div class="empty-state">Start the conversation below.</div>`
+      : grouped
+          .map((item) => {
+            if (item.type === 'user') {
+              const s = item.step;
+              const atts = Array.isArray(s.attachments) && s.attachments.length > 0
+                ? `<div class="msg-attachments">${s.attachments.map((a) => `<span class="badge">${escapeHtml(a)}</span>`).join('')}</div>`
+                : '';
+              return `
+                <div class="msg-user-row">
+                  <div class="msg-user-bubble">
+                    <div class="md">${renderMarkdown(s.content || '')}</div>
+                    ${atts}
+                  </div>
+                </div>
+              `;
+            }
+            if (item.type === 'assistant') {
+              return `<div class="msg-assistant md">${renderMarkdown(item.step.content || '')}</div>`;
+            }
+            const isOpen = state.openGroups.has(item.id);
+            return `
+              <div class="trace-group ${isOpen ? 'open' : ''}">
+                <button type="button" class="trace-summary" data-toggle-group="${escapeHtml(item.id)}">
+                  ${ICONS.chevron}
+                  <span>${escapeHtml(summarizeTraceGroup(item.steps))}</span>
+                </button>
+                <div class="trace-body">
+                  ${item.steps.map((s) => renderTraceItem(s)).join('')}
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+  const approvalHtml = pending
+    ? `
+      <div class="approval-bar">
+        <div class="approval-title">${escapeHtml(pending.title || 'Approval Required')}</div>
+        ${pending.commandLine ? `<div class="approval-cmd">${escapeHtml(pending.commandLine)}</div>` : ''}
+        ${pending.filePath ? `<div class="approval-cmd">${escapeHtml(pending.filePath)}</div>` : ''}
+        ${pending.description ? `<div class="approval-desc">${escapeHtml(pending.description)}</div>` : ''}
+        ${
+          pending.kind === 'question'
+            ? `<input id="approval-response-input" class="input" type="text" value="${escapeHtml(state.approvalResponse)}" placeholder="Optional response…" />`
+            : ''
+        }
+        <div class="approval-actions">
+          <button type="button" class="btn-deny" id="btn-deny" ${state.approving ? 'disabled' : ''}>Deny</button>
+          <button type="button" class="btn-approve" id="btn-approve" ${state.approving ? 'disabled' : ''}>${state.approving ? 'Sending…' : 'Approve'}</button>
+        </div>
+      </div>
+    `
+    : '';
+
+  const attChips = [
+    ...state.pendingMedia.map(
+      (m, idx) => `
+        <span class="att-chip">
+          <span>${escapeHtml(m.displayName || m.mimeType)}</span>
+          <button type="button" data-rm-media="${idx}" aria-label="Remove">&times;</button>
+        </span>
+      `
+    ),
+    ...state.pendingContext.map(
+      (c, idx) => `
+        <span class="att-chip">
+          <span>${escapeHtml(c.label || c.uri || c.type)}</span>
+          <button type="button" data-rm-ctx="${idx}" aria-label="Remove">&times;</button>
+        </span>
+      `
+    ),
+  ].join('');
+
+  const canSend =
+    !state.sending &&
+    (state.draftText.trim().length > 0 ||
+      state.pendingMedia.length > 0 ||
+      state.pendingContext.length > 0);
+
+  return `
+    <header class="topbar">
+      <button type="button" class="icon-btn" id="btn-back" title="Back">${ICONS.back}</button>
+      <div class="topbar-title-wrap">
+        <span class="status-dot ${escapeHtml(status)}"></span>
+        <div class="topbar-title">${escapeHtml(title)}</div>
+      </div>
+      <button type="button" class="pill-btn" data-open-modal="permissions" title="Permission mode">
+        ${ICONS.shield}<span>${escapeHtml(currentPresetLabel())}</span>
+      </button>
+      ${
+        status === 'running'
+          ? `<button type="button" class="icon-btn danger" id="btn-cancel" title="Cancel generation">${ICONS.stop}</button>`
+          : ''
+      }
+      <button type="button" class="icon-btn" id="btn-refresh-chat" title="Refresh">${ICONS.refresh}</button>
+    </header>
+
+    ${
+      state.showDisconnectBanner
+        ? `<div class="banner warn"><span>Bridge reconnecting…</span><button type="button" class="secondary-btn" id="btn-retry-ws" style="height:26px;font-size:12px;">Retry</button></div>`
+        : ''
+    }
+
+    <div class="scroll-body" id="chat-scroll">
+      <div class="messages-list">${messagesHtml}</div>
+    </div>
+
+    ${approvalHtml}
+
+    <div class="composer-outer">
+      ${attChips ? `<div class="attachment-strip">${attChips}</div>` : ''}
+      <div class="composer-box">
+        <textarea
+          id="composer-input"
+          class="composer-input"
+          rows="1"
+          placeholder="Ask Antigravity…"
+        >${escapeHtml(state.draftText)}</textarea>
+        <div class="composer-toolbar">
+          <button type="button" class="composer-plus" data-open-modal="context" title="Add context or file">${ICONS.plus}</button>
+          <button type="button" class="model-pill" data-open-modal="models" title="Select model">
+            ${ICONS.spark}<span class="model-pill-label">${escapeHtml(currentModelLabel())}</span>
+          </button>
+          <button type="button" class="send-btn" id="btn-send" ${canSend ? '' : 'disabled'} title="Send">${ICONS.send}</button>
+        </div>
+      </div>
+    </div>
+    <input type="file" id="hidden-file-input" style="display:none" multiple />
+  `;
+}
+
+function renderModal() {
+  if (!state.modal) {
+    modalRoot.innerHTML = '';
+    return;
+  }
+
+  if (state.modal === 'disconnect') {
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop center" data-close-modal="1">
+        <div class="dialog" onclick="event.stopPropagation()">
+          <div class="sheet-title">Disconnect from Bridge?</div>
+          <div style="font-size:13.5px; color:var(--text-muted);">
+            This removes the saved auth token from this browser. You can reconnect anytime using the bridge link or token.
+          </div>
+          <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+            <button type="button" class="secondary-btn" data-close-modal="1">Cancel</button>
+            <button type="button" class="secondary-btn" id="btn-confirm-disconnect" style="color:var(--red); border-color:rgba(248,113,113,0.45);">Disconnect</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('btn-confirm-disconnect')?.addEventListener('click', () => {
+      disconnectBridge(true);
+    });
+    bindModalBackdropClose();
+    return;
+  }
+
+  if (state.modal === 'permissions') {
+    const presets = state.permissions?.presets || [];
+    const active = state.permissions?.globalPreset;
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-close-modal="1">
+        <div class="sheet" onclick="event.stopPropagation()">
+          <div class="sheet-header">
+            <span class="sheet-title">Permission Mode</span>
+            <button type="button" class="icon-btn" data-close-modal="1">${ICONS.close}</button>
+          </div>
+          <div class="sheet-body">
+            ${presets
+              .map(
+                (p) => `
+                  <button type="button" class="sheet-row ${p.id === active ? 'selected' : ''}" data-select-preset="${escapeHtml(p.id)}">
+                    <div class="sheet-row-main">
+                      <div class="sheet-row-title">${escapeHtml(p.label)}</div>
+                      <div class="sheet-row-sub">${escapeHtml(p.description)}</div>
+                    </div>
+                  </button>
+                `
+              )
+              .join('')}
+          </div>
+        </div>
+      </div>
+    `;
+    modalRoot.querySelectorAll('[data-select-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        void updatePermissionPreset(btn.getAttribute('data-select-preset'));
+      });
+    });
+    bindModalBackdropClose();
+    return;
+  }
+
+  if (state.modal === 'models') {
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-close-modal="1">
+        <div class="sheet" onclick="event.stopPropagation()">
+          <div class="sheet-header">
+            <span class="sheet-title">Select Model</span>
+            <button type="button" class="icon-btn" data-close-modal="1">${ICONS.close}</button>
+          </div>
+          <div class="sheet-body">
+            ${
+              state.models.length === 0
+                ? `<div class="empty-state">No models loaded yet.</div>`
+                : state.models
+                    .map((m) => {
+                      const quota =
+                        typeof m.remainingFraction === 'number'
+                          ? `${Math.round(m.remainingFraction * 100)}% quota`
+                          : '';
+                      const sub = [m.tagTitle, quota].filter(Boolean).join(' • ');
+                      return `
+                        <button type="button" class="sheet-row ${m.id === state.selectedModel ? 'selected' : ''}" data-select-model="${escapeHtml(m.id)}">
+                          <div class="sheet-row-main">
+                            <div class="sheet-row-title">${escapeHtml(m.label)}</div>
+                            ${sub ? `<div class="sheet-row-sub">${escapeHtml(sub)}</div>` : ''}
+                          </div>
+                        </button>
+                      `;
+                    })
+                    .join('')
+            }
+          </div>
+        </div>
+      </div>
+    `;
+    modalRoot.querySelectorAll('[data-select-model]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.selectedModel = btn.getAttribute('data-select-model');
+        state.modal = null;
+        render();
+      });
+    });
+    bindModalBackdropClose();
+    return;
+  }
+
+  if (state.modal === 'push') {
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
+    const needsSetup = !state.pushSupported || (isIos && !isStandalone);
+
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop center" data-close-modal="1">
+        <div class="dialog" onclick="event.stopPropagation()">
+          <div class="sheet-header" style="padding:0 0 8px;">
+            <span class="sheet-title">Push Notifications</span>
+            <button type="button" class="icon-btn" data-close-modal="1">${ICONS.close}</button>
+          </div>
+          <div style="font-size:13.5px; color:var(--text-muted);">
+            Receive lock-screen alerts whenever your desktop agent pauses for approval or finishes a run.
+          </div>
+          ${
+            needsSetup
+              ? `<div class="banner info" style="border-radius:10px; font-size:12.5px;">
+                   <span>${
+                     !window.isSecureContext
+                       ? 'Web Push requires HTTPS. Run <code>tailscale serve --bg 4780</code> on your desktop and open the <code>https://*.ts.net</code> URL.'
+                       : 'On iPhone/iPad, tap <strong>Share → Add to Home Screen</strong> first, then open the Home Screen icon to enable Web Push.'
+                   }</span>
+                 </div>`
+              : state.pushSubscribed
+                ? `<div style="display:flex; flex-direction:column; gap:8px;">
+                     <button type="button" class="primary-btn" id="btn-test-push">Send Test Notification</button>
+                     <button type="button" class="secondary-btn" id="btn-disable-push" style="width:100%;">Disable Notifications</button>
+                   </div>`
+                : `<button type="button" class="primary-btn" id="btn-enable-push">Enable Push Notifications</button>`
+          }
+        </div>
+      </div>
+    `;
+    document.getElementById('btn-enable-push')?.addEventListener('click', () => void enableWebPush());
+    document.getElementById('btn-disable-push')?.addEventListener('click', () => void disableWebPush());
+    document.getElementById('btn-test-push')?.addEventListener('click', () => void sendTestPush());
+    bindModalBackdropClose();
+    return;
+  }
+
+  if (state.modal === 'context') {
+    const tabs = [
+      { id: 'media', label: 'Photo / File' },
+      { id: 'files', label: 'Files' },
+      { id: 'directories', label: 'Folders' },
+      { id: 'skills', label: 'Skills' },
+      { id: 'rules', label: 'Rules' },
+      { id: 'workflows', label: 'Workflows' },
+      { id: 'conversations', label: 'Chats' },
+      { id: 'snippet', label: 'Snippet' },
+    ];
+
+    let bodyHtml = '';
+    if (state.contextTab === 'media') {
+      bodyHtml = `
+        <button type="button" class="primary-btn" id="btn-pick-device-file">Choose Photo or File from Device</button>
+        <div style="font-size:12.5px; color:var(--text-muted); text-align:center;">
+          Selected files are attached inline with your next message (up to 15 MB).
+        </div>
+      `;
+    } else if (state.contextTab === 'snippet') {
+      bodyHtml = `
+        <div class="field" style="margin-bottom:8px;">
+          <label>Label (optional)</label>
+          <input id="snippet-label" class="input" type="text" value="${escapeHtml(state.snippetLabel)}" placeholder="e.g. Error log" />
+        </div>
+        <div class="field" style="margin-bottom:10px;">
+          <label>Snippet text</label>
+          <textarea id="snippet-content" class="input" rows="5" placeholder="Paste code or context…">${escapeHtml(state.snippetContent)}</textarea>
+        </div>
+        <button type="button" class="primary-btn" id="btn-add-snippet">Attach Snippet</button>
+      `;
+    } else {
+      const entries = state.contextCatalog?.[state.contextTab] || [];
+      bodyHtml = `
+        <input id="ctx-search" class="input" type="search" value="${escapeHtml(state.contextQuery)}" placeholder="Filter ${escapeHtml(state.contextTab)}…" />
+        ${
+          state.contextLoading
+            ? `<div class="empty-state" style="padding:20px;">Loading…</div>`
+            : entries.length === 0
+              ? `<div class="empty-state" style="padding:20px;">No matching items.</div>`
+              : entries
+                  .map(
+                    (entry, idx) => `
+                      <button type="button" class="sheet-row" data-pick-ctx="${idx}">
+                        <div class="sheet-row-main">
+                          <div class="sheet-row-title">${escapeHtml(entry.label)}</div>
+                          ${entry.subtitle ? `<div class="sheet-row-sub">${escapeHtml(entry.subtitle)}</div>` : ''}
+                        </div>
+                      </button>
+                    `
+                  )
+                  .join('')
+        }
+      `;
+    }
+
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-close-modal="1">
+        <div class="sheet" onclick="event.stopPropagation()">
+          <div class="sheet-header">
+            <span class="sheet-title">Add Context</span>
+            <button type="button" class="icon-btn" data-close-modal="1">${ICONS.close}</button>
+          </div>
+          <div class="tabs">
+            ${tabs
+              .map(
+                (t) =>
+                  `<button type="button" class="tab-btn ${state.contextTab === t.id ? 'active' : ''}" data-ctx-tab="${t.id}">${t.label}</button>`
+              )
+              .join('')}
+          </div>
+          <div class="sheet-body">${bodyHtml}</div>
+        </div>
+      </div>
+    `;
+
+    modalRoot.querySelectorAll('[data-ctx-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.contextTab = btn.getAttribute('data-ctx-tab');
+        if (!state.contextCatalog && !['media', 'snippet'].includes(state.contextTab)) {
+          void loadContextCatalog(state.contextQuery);
+        } else {
+          renderModal();
+        }
+      });
+    });
+
+    document.getElementById('btn-pick-device-file')?.addEventListener('click', () => {
+      document.getElementById('hidden-file-input')?.click();
+    });
+
+    document.getElementById('btn-add-snippet')?.addEventListener('click', () => {
+      const label = document.getElementById('snippet-label')?.value.trim() || 'Snippet';
+      const content = document.getElementById('snippet-content')?.value || '';
+      if (!content.trim()) {
+        showToast('Enter snippet text first.');
+        return;
+      }
+      state.pendingContext.push({ type: 'textBlock', label, content });
+      state.snippetLabel = '';
+      state.snippetContent = '';
+      state.modal = null;
+      render();
+    });
+
+    const searchInput = document.getElementById('ctx-search');
+    if (searchInput) {
+      searchInput.addEventListener('input', (e) => {
+        state.contextQuery = e.target.value;
+        if (contextSearchTimer) clearTimeout(contextSearchTimer);
+        contextSearchTimer = setTimeout(() => {
+          void loadContextCatalog(state.contextQuery);
+        }, 250);
+      });
+    }
+
+    modalRoot.querySelectorAll('[data-pick-ctx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-pick-ctx'));
+        const entry = state.contextCatalog?.[state.contextTab]?.[idx];
+        if (!entry) return;
+        state.pendingContext.push({
+          type: entry.type,
+          uri: entry.uri,
+          label: entry.label,
+          content: entry.content,
+        });
+        state.modal = null;
+        render();
+      });
+    });
+
+    bindModalBackdropClose();
+  }
+}
+
+function bindModalBackdropClose() {
+  modalRoot.querySelectorAll('[data-close-modal]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.modal = null;
+      renderModal();
+    });
+  });
+}
+
+function attachDeviceFiles(fileList) {
+  const files = Array.from(fileList || []);
+  for (const file of files) {
+    if (file.size > 15 * 1024 * 1024) {
+      showToast(`${file.name} exceeds 15 MB limit.`);
+      continue;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+      if (!base64) return;
+      state.pendingMedia.push({
+        mimeType: file.type || 'application/octet-stream',
+        inlineData: base64,
+        displayName: file.name,
+      });
+      state.modal = null;
+      render();
+    };
+    reader.readAsDataURL(file);
+  }
+}
+
+function render() {
+  const prevScrollTop = document.getElementById('chat-scroll')?.scrollTop ?? null;
+
+  if (!state.token) {
+    appEl.innerHTML = renderPairingView();
+    const form = document.getElementById('pairing-form');
+    form?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const urlVal = document.getElementById('pair-url')?.value.trim().replace(/\/+$/, '');
+      const tokVal = document.getElementById('pair-token')?.value.trim();
+      if (!urlVal || !tokVal) return;
+      state.baseUrl = urlVal;
+      state.token = tokVal;
+      state.lastError = null;
+      saveConfig();
+      void bootstrapData();
+    });
+    renderModal();
+    return;
+  }
+
+  if (state.activeChatId) {
+    appEl.innerHTML = renderChatView();
+    if (prevScrollTop !== null) {
+      const scroller = document.getElementById('chat-scroll');
+      if (scroller) scroller.scrollTop = prevScrollTop;
+    }
+    bindChatEvents();
+  } else {
+    appEl.innerHTML = renderConversationListView();
+    bindListEvents();
+  }
+
+  // Common modal openers & retry
+  appEl.querySelectorAll('[data-open-modal]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.getAttribute('data-open-modal');
+      state.modal = target;
+      if (target === 'context' && !state.contextCatalog) {
+        void loadContextCatalog('');
+      } else {
+        renderModal();
+      }
+    });
+  });
+
+  document.getElementById('btn-retry-ws')?.addEventListener('click', () => {
+    connectWebSocket();
+  });
+
+  renderModal();
+}
+
+function bindListEvents() {
+  document.getElementById('btn-refresh-list')?.addEventListener('click', () => {
+    void refreshConversations();
+  });
+
+  document.getElementById('btn-toggle-archived')?.addEventListener('click', () => {
+    state.includeArchived = !state.includeArchived;
+    saveConfig();
+    connectWebSocket();
+    void refreshConversations();
+  });
+
+  document.getElementById('btn-new-chat')?.addEventListener('click', () => {
+    void createNewChat();
+  });
+
+  appEl.querySelectorAll('[data-open-chat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-open-chat');
+      if (id) void openChat(id);
+    });
+  });
+}
+
+function bindChatEvents() {
+  document.getElementById('btn-back')?.addEventListener('click', () => {
+    state.activeChatId = null;
+    state.trajectory = null;
+    render();
+    void refreshConversations();
+  });
+
+  document.getElementById('btn-refresh-chat')?.addEventListener('click', () => {
+    void refreshActiveChat(false);
+  });
+
+  document.getElementById('btn-cancel')?.addEventListener('click', () => {
+    void cancelGeneration();
+  });
+
+  document.getElementById('btn-approve')?.addEventListener('click', () => {
+    void respondApproval(true);
+  });
+
+  document.getElementById('btn-deny')?.addEventListener('click', () => {
+    void respondApproval(false);
+  });
+
+  document.getElementById('approval-response-input')?.addEventListener('input', (e) => {
+    state.approvalResponse = e.target.value;
+  });
+
+  appEl.querySelectorAll('[data-toggle-group]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-toggle-group');
+      if (!id) return;
+      if (state.openGroups.has(id)) state.openGroups.delete(id);
+      else state.openGroups.add(id);
+      render();
+    });
+  });
+
+  appEl.querySelectorAll('[data-toggle-step]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const id = el.getAttribute('data-toggle-step');
+      if (!id) return;
+      if (state.expandedSteps.has(id)) state.expandedSteps.delete(id);
+      else state.expandedSteps.add(id);
+      render();
+    });
+  });
+
+  appEl.querySelectorAll('[data-copy-code]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const code = btn.closest('.md-code-wrap')?.querySelector('pre code')?.textContent || '';
+      navigator.clipboard?.writeText(code).then(() => showToast('Copied code'));
+    });
+  });
+
+  appEl.querySelectorAll('[data-rm-media]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.pendingMedia.splice(Number(btn.getAttribute('data-rm-media')), 1);
+      render();
+    });
+  });
+
+  appEl.querySelectorAll('[data-rm-ctx]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.pendingContext.splice(Number(btn.getAttribute('data-rm-ctx')), 1);
+      render();
+    });
+  });
+
+  const input = document.getElementById('composer-input');
+  if (input) {
+    const autoResize = () => {
+      input.style.height = 'auto';
+      input.style.height = `${Math.min(130, input.scrollHeight)}px`;
+    };
+    autoResize();
+    input.addEventListener('input', () => {
+      state.draftText = input.value;
+      autoResize();
+      const sendBtn = document.getElementById('btn-send');
+      if (sendBtn) {
+        sendBtn.disabled =
+          state.sending ||
+          (!state.draftText.trim() &&
+            state.pendingMedia.length === 0 &&
+            state.pendingContext.length === 0);
+      }
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        void sendMessage();
+      }
+    });
+  }
+
+  document.getElementById('btn-send')?.addEventListener('click', () => {
+    void sendMessage();
+  });
+
+  const fileInput = document.getElementById('hidden-file-input');
+  fileInput?.addEventListener('change', (e) => {
+    attachDeviceFiles(e.target.files);
+    e.target.value = '';
+  });
+}
+
+// Keep app pinned cleanly above iOS Safari soft keyboard via visualViewport
+function syncViewportHeight() {
+  const height = window.visualViewport?.height || window.innerHeight;
+  document.documentElement.style.setProperty('--app-height', `${Math.round(height)}px`);
+}
+
+window.visualViewport?.addEventListener('resize', syncViewportHeight);
+window.addEventListener('resize', syncViewportHeight);
+syncViewportHeight();
+
+// Instant resync when waking iOS/Android browser from lock screen or background
+const handleResume = () => {
+  if (!state.token || document.visibilityState === 'hidden') return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    connectWebSocket();
+  }
+  if (state.activeChatId) {
+    void refreshActiveChat(false);
+  } else {
+    void refreshConversations();
+  }
+};
+
+document.addEventListener('visibilitychange', handleResume);
+window.addEventListener('focus', handleResume);
+window.addEventListener('online', handleResume);
+
+// Boot
+loadConfig();
+void initServiceWorker();
+if (state.token) {
+  void bootstrapData();
+} else {
+  render();
+}

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Windows ConnectRPC discovery, probe, and WebSocket/REST bridge for Antigravity Desktop",
+  "description": "Cross-platform ConnectRPC discovery, probe, PWA host, and WebSocket/REST bridge for Antigravity Desktop",
   "scripts": {
     "probe": "tsx src/probe.ts",
     "update:sync": "tsx src/sync-update.ts",
@@ -14,11 +14,13 @@
   },
   "dependencies": {
     "qrcode-terminal": "^0.12.0",
+    "web-push": "^4.0.0",
     "ws": "^8.18.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "@types/qrcode-terminal": "^0.12.2",
+    "@types/web-push": "^3.6.4",
     "@types/ws": "^8.5.13",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
