@@ -22,15 +22,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -48,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import com.agyremote.app.data.SocketConnectionState
 import com.agyremote.app.model.BridgeStatus
 import com.agyremote.app.model.ConversationSummary
+import com.agyremote.app.model.UpdateInfo
+import com.agyremote.app.updater.UpdateUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,6 +63,7 @@ fun ConversationListScreen(
     bridgeStatus: BridgeStatus?,
     conversations: List<ConversationSummary>,
     showArchived: Boolean,
+    updateState: UpdateUiState,
     isRefreshing: Boolean,
     errorText: String?,
     onSelectConversation: (String) -> Unit,
@@ -64,6 +71,10 @@ fun ConversationListScreen(
     onToggleShowArchived: () -> Unit,
     onRefresh: () -> Unit,
     onRediscover: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onDownloadUpdate: (UpdateInfo) -> Unit,
+    onRetryInstallUpdate: () -> Unit,
+    onDismissUpdate: () -> Unit,
     onUnpair: () -> Unit
 ) {
     val archivedCount = conversations.count { it.archived }
@@ -107,6 +118,9 @@ fun ConversationListScreen(
                         }
                     },
                     actions = {
+                        IconButton(onClick = onCheckUpdate) {
+                            Icon(Icons.Default.SystemUpdate, contentDescription = "Check for App Update")
+                        }
                         IconButton(onClick = onRediscover) {
                             Icon(Icons.Default.Search, contentDescription = "Re-discover Desktop LS")
                         }
@@ -135,6 +149,13 @@ fun ConversationListScreen(
                 .padding(padding)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
+                UpdateBanner(
+                    state = updateState,
+                    onDownload = onDownloadUpdate,
+                    onRetryInstall = onRetryInstallUpdate,
+                    onDismiss = onDismissUpdate
+                )
+
                 val bannerError = errorText ?: bridgeStatus?.lastError
                 if (!bannerError.isNullOrBlank()) {
                     Surface(
@@ -212,6 +233,172 @@ fun ConversationListScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun UpdateBanner(
+    state: UpdateUiState,
+    onDownload: (UpdateInfo) -> Unit,
+    onRetryInstall: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    when (state) {
+        is UpdateUiState.Idle -> Unit
+
+        is UpdateUiState.Checking -> {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Text(
+                        text = "Checking bridge & GitHub Releases for app updates...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
+        is UpdateUiState.UpToDate -> {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "Up to date (v${state.currentVersion})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Dismiss")
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
+        is UpdateUiState.Available -> {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Update available: v${state.info.versionName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        if (state.info.notes.isNotBlank()) {
+                            Text(
+                                text = state.info.notes,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = { onDownload(state.info) }) {
+                        Text("Update")
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
+        is UpdateUiState.Downloading -> {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    val pct = (state.progress * 100).toInt()
+                    Text(
+                        text = "Downloading v${state.info.versionName}... $pct%",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { state.progress },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
+        is UpdateUiState.ReadyToInstall -> {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        text = if (state.needsInstallPermission) {
+                            "Allow 'Install unknown apps', then tap Install."
+                        } else {
+                            "v${state.info.versionName} downloaded and verified."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = onRetryInstall) {
+                        Text("Install")
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
+        is UpdateUiState.Error -> {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = state.message,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Dismiss",
+                            tint = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
     }
 }

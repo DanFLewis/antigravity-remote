@@ -48,6 +48,7 @@ class MainActivity : ComponentActivity() {
                 val actionError by viewModel.actionError.collectAsState()
                 val connectionError by viewModel.connectionError.collectAsState()
                 val showArchived by viewModel.showArchived.collectAsState()
+                val updateState by viewModel.updateState.collectAsState()
 
                 val combinedError = actionError ?: connectionError
 
@@ -62,6 +63,7 @@ class MainActivity : ComponentActivity() {
                         bridgeStatus = bridgeStatus,
                         conversations = conversations,
                         showArchived = showArchived,
+                        updateState = updateState,
                         isRefreshing = isRefreshing,
                         errorText = combinedError,
                         onSelectConversation = { id -> viewModel.selectConversation(id) },
@@ -69,6 +71,10 @@ class MainActivity : ComponentActivity() {
                         onToggleShowArchived = { viewModel.toggleShowArchived() },
                         onRefresh = { viewModel.refreshNow() },
                         onRediscover = { viewModel.rediscoverLanguageServer() },
+                        onCheckUpdate = { viewModel.checkForAppUpdate(syncFromGitHub = true) },
+                        onDownloadUpdate = { info -> viewModel.downloadAndInstallUpdate(info) },
+                        onRetryInstallUpdate = { viewModel.retryInstallDownloadedApk() },
+                        onDismissUpdate = { viewModel.dismissUpdateBanner() },
                         onUnpair = { viewModel.unpair() }
                     )
                 } else {

@@ -10,7 +10,11 @@ import com.agyremote.app.model.BridgeStatus
 import com.agyremote.app.model.ConversationSummary
 import com.agyremote.app.model.NormalizedTrajectory
 import com.agyremote.app.model.PairingPayload
+import com.agyremote.app.model.UpdateInfo
 import com.agyremote.app.notifications.AgentNotifier
+import com.agyremote.app.updater.AppUpdater
+import com.agyremote.app.updater.InstallLaunchResult
+import com.agyremote.app.updater.UpdateUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,6 +24,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settings = SettingsStore(application)
     private val notifier = AgentNotifier(application)
     private val bridge = BridgeClient(viewModelScope)
+    private val updater = AppUpdater(application)
 
     private val _pairing = MutableStateFlow(settings.getPairing())
     val pairing: StateFlow<PairingPayload?> = _pairing.asStateFlow()
@@ -39,6 +44,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showArchived = MutableStateFlow(false)
     val showArchived: StateFlow<Boolean> = _showArchived.asStateFlow()
 
+    private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
     val socketState: StateFlow<SocketConnectionState> = bridge.socketState
     val bridgeStatus: StateFlow<BridgeStatus?> = bridge.bridgeStatus
     val conversations: StateFlow<List<ConversationSummary>> = bridge.conversations
@@ -48,6 +56,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         _pairing.value?.let { saved ->
             bridge.configure(saved)
+            checkForAppUpdate(syncFromGitHub = false, silent = true)
         }
 
         viewModelScope.launch {
@@ -74,7 +83,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             viewModelScope.launch {
                 bridge.resyncActiveState()
             }
+            if (_updateState.value is UpdateUiState.Idle) {
+                checkForAppUpdate(syncFromGitHub = false, silent = true)
+            }
         }
+    }
+
+    fun checkForAppUpdate(syncFromGitHub: Boolean, silent: Boolean = false) {
+        val cfg = _pairing.value ?: return
+        viewModelScope.launch {
+            if (!silent) {
+                _updateState.value = UpdateUiState.Checking
+            }
+            runCatching { updater.checkForUpdate(cfg, syncFromGitHub) }
+                .onSuccess { info ->
+                    if (updater.isNewer(info)) {
+                        _updateState.value = UpdateUiState.Available(info)
+                    } else if (!silent) {
+                        if (!info.syncError.isNullOrBlank() && !info.available) {
+                            _updateState.value = UpdateUiState.Error(info.syncError)
+                        } else {
+                            _updateState.value = UpdateUiState.UpToDate(
+                                "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (!silent) {
+                        _updateState.value = UpdateUiState.Error(
+                            err.message ?: "Could not check for updates."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun downloadAndInstallUpdate(info: UpdateInfo) {
+        val cfg = _pairing.value ?: return
+        viewModelScope.launch {
+            _updateState.value = UpdateUiState.Downloading(info, 0f)
+            runCatching {
+                updater.downloadApk(cfg, info.sha256) { progress ->
+                    _updateState.value = UpdateUiState.Downloading(info, progress)
+                }
+            }.onSuccess { apkFile ->
+                val result = updater.launchInstaller(apkFile)
+                _updateState.value = UpdateUiState.ReadyToInstall(
+                    info = info,
+                    apkFile = apkFile,
+                    needsInstallPermission = result == InstallLaunchResult.PERMISSION_REQUIRED
+                )
+            }.onFailure { err ->
+                _updateState.value = UpdateUiState.Error(
+                    err.message ?: "Failed to download APK update."
+                )
+            }
+        }
+    }
+
+    fun retryInstallDownloadedApk() {
+        val state = _updateState.value as? UpdateUiState.ReadyToInstall ?: return
+        val result = updater.launchInstaller(state.apkFile)
+        _updateState.value = state.copy(
+            needsInstallPermission = result == InstallLaunchResult.PERMISSION_REQUIRED
+        )
+    }
+
+    fun dismissUpdateBanner() {
+        _updateState.value = UpdateUiState.Idle
     }
 
     suspend fun testAndSavePairing(candidate: PairingPayload): Result<BridgeStatus> {
@@ -90,6 +167,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _pairing.value = saved
             bridge.configure(saved)
             bridge.resyncActiveState()
+            checkForAppUpdate(syncFromGitHub = false, silent = true)
         }
         return result
     }
@@ -99,6 +177,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         settings.clearPairing()
         _selectedConversationId.value = null
         _pairing.value = null
+        _updateState.value = UpdateUiState.Idle
     }
 
     fun selectConversation(id: String?) {

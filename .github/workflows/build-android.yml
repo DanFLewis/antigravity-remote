@@ -2,13 +2,18 @@ name: Build Android APK
 
 on:
   push:
+    branches:
+      - main
     paths:
       - "android/**"
       - ".github/workflows/build-android.yml"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  build-debug-apk:
+  build-signed-apk:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,12 +30,76 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Build Debug APK
-        working-directory: android
-        run: gradle assembleDebug --no-daemon
+      - name: Decode persistent Android signing keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_B64" | base64 --decode > android/signing.p12
 
-      - name: Upload Debug APK
+      - name: Compute version metadata
+        id: ver
+        run: |
+          CODE=$((100 + GITHUB_RUN_NUMBER))
+          NAME="0.1.${GITHUB_RUN_NUMBER}"
+          NOTES=$(git log -1 --pretty=%s)
+          echo "version_code=${CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "notes=${NOTES}" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed Release APK
+        working-directory: android
+        env:
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+          ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/android/signing.p12
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
+
+      - name: Package APK and update-manifest.json
+        env:
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+          NOTES: ${{ steps.ver.outputs.notes }}
+        run: |
+          mkdir -p dist-apk
+          cp android/app/build/outputs/apk/release/app-release.apk dist-apk/antigravity-remote.apk
+          export SHA256=$(sha256sum dist-apk/antigravity-remote.apk | awk '{print $1}')
+          export PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          python3 - <<'PY' > dist-apk/update-manifest.json
+          import json, os
+          print(json.dumps({
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "versionName": os.environ["VERSION_NAME"],
+              "apkFileName": "antigravity-remote.apk",
+              "sha256": os.environ["SHA256"],
+              "publishedAt": os.environ["PUBLISHED_AT"],
+              "notes": os.environ["NOTES"],
+          }, indent=2))
+          PY
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: antigravity-remote-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: antigravity-remote-apk
+          path: |
+            dist-apk/antigravity-remote.apk
+            dist-apk/update-manifest.json
+
+      - name: Publish GitHub Release for in-app self-updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.ver.outputs.version_name }}
+          NOTES: ${{ steps.ver.outputs.notes }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-apk/antigravity-remote.apk dist-apk/update-manifest.json --clobber
+          else
+            gh release create "$TAG" \
+              dist-apk/antigravity-remote.apk \
+              dist-apk/update-manifest.json \
+              --title "Antigravity Remote $TAG" \
+              --notes "$NOTES" \
+              --latest
+          fi

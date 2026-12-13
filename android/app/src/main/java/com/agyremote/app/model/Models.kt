@@ -129,3 +129,15 @@ data class ApproveRequest(
     val kind: String? = null,
     val responseText: String? = null
 )
+
+@Serializable
+data class UpdateInfo(
+    val available: Boolean = false,
+    val versionCode: Int = 0,
+    val versionName: String = "",
+    val sha256: String = "",
+    val sizeBytes: Long = 0,
+    val notes: String = "",
+    val publishedAt: String = "",
+    val syncError: String? = null
+)

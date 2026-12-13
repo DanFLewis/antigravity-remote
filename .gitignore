@@ -1,6 +1,7 @@
 # Node / Bridge
 bridge/node_modules/
 bridge/dist/
+bridge/updates/
 bridge/.bridge-secret.json
 bridge/probe-report.json
 
@@ -13,6 +14,7 @@ android/app/build/
 *.iml
 *.keystore
 *.jks
+*.p12
 
 # OS / Editor
 .DS_Store

@@ -8,6 +8,7 @@ import qrcode from 'qrcode-terminal';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ConnectRpcClient } from './connectrpc.js';
 import { BridgeStateManager } from './state.js';
+import { getLocalUpdateInfo, streamUpdateApk, syncUpdateFromGitHub } from './updates.js';
 import type { BridgeEvent, PairingPayload } from './types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -119,6 +120,26 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/rediscover') {
       const updated = await state.forceRediscover();
       sendJson(res, 200, updated);
+      return;
+    }
+
+    // GET /api/update (check staged APK version info)
+    if (req.method === 'GET' && url.pathname === '/api/update') {
+      const info = await getLocalUpdateInfo();
+      sendJson(res, 200, info);
+      return;
+    }
+
+    // POST /api/update/sync (pull latest signed GitHub Release APK onto Windows bridge)
+    if (req.method === 'POST' && url.pathname === '/api/update/sync') {
+      const info = await syncUpdateFromGitHub();
+      sendJson(res, 200, info);
+      return;
+    }
+
+    // GET /api/update/apk (stream staged APK binary to Android client)
+    if (req.method === 'GET' && url.pathname === '/api/update/apk') {
+      await streamUpdateApk(res);
       return;
     }
 

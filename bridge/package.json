@@ -6,6 +6,7 @@
   "description": "Windows ConnectRPC discovery, probe, and WebSocket/REST bridge for Antigravity Desktop",
   "scripts": {
     "probe": "tsx src/probe.ts",
+    "update:sync": "tsx src/sync-update.ts",
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
     "build": "tsc",
