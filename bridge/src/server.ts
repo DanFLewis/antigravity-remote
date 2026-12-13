@@ -93,11 +93,11 @@ function scanWorkspaceContext(
   const needle = query.trim().toLowerCase();
   const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
   let visitedDirs = 0;
-  const deadlineMs = Date.now() + 250;
+  const deadlineMs = Date.now() + (needle ? 1200 : 350);
 
   while (
     queue.length > 0 &&
-    visitedDirs < 1500 &&
+    visitedDirs < (needle ? 5000 : 1500) &&
     Date.now() < deadlineMs &&
     (files.length < 40 || directories.length < 25)
   ) {

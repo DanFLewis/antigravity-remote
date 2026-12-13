@@ -677,7 +677,7 @@ private fun subGroupActivity(steps: List<NormalizedStep>): List<SubGroupItem> {
 private fun formatDurationLabel(steps: List<NormalizedStep>, isLive: Boolean): String {
     if (isLive) return "Working"
     val start = steps.firstNotNullOfOrNull { parseInstantOrNull(it.timestamp) }
-    val end = steps.lastNotNullOfOrNull { parseInstantOrNull(it.timestamp) }
+    val end = steps.asReversed().firstNotNullOfOrNull { parseInstantOrNull(it.timestamp) }
     if (start != null && end != null) {
         val secs = Duration.between(start, end).seconds.coerceAtLeast(0)
         return when {
