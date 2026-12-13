@@ -1,5 +1,7 @@
 package com.agyremote.app.ui
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -22,11 +25,10 @@ import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -34,10 +36,12 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,46 +73,53 @@ fun ConversationListScreen(
         conversations.filter { !it.archived }
     }
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = hostName,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        val subtitle = when {
-                            socketState != SocketConnectionState.CONNECTED -> "Bridge: ${socketState.name.lowercase()}"
-                            bridgeStatus?.connected == true ->
-                                "LS connected (port ${bridgeStatus.server?.port ?: 0})"
-                            else -> "Bridge online • Waiting for Antigravity Desktop"
-                        }
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (bridgeStatus?.connected == true && socketState == SocketConnectionState.CONNECTED) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.tertiary
+            Column {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background
+                    ),
+                    title = {
+                        Column {
+                            Text(
+                                text = hostName,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            val subtitle = when {
+                                socketState != SocketConnectionState.CONNECTED -> "Bridge: ${socketState.name.lowercase()}"
+                                bridgeStatus?.connected == true ->
+                                    "LS connected (port ${bridgeStatus.server?.port ?: 0})"
+                                else -> "Bridge online • Waiting for Antigravity Desktop"
                             }
-                        )
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (bridgeStatus?.connected == true && socketState == SocketConnectionState.CONNECTED) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    MaterialTheme.colorScheme.tertiary
+                                }
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = onRediscover) {
+                            Icon(Icons.Default.Search, contentDescription = "Re-discover Desktop LS")
+                        }
+                        IconButton(onClick = onRefresh) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Resync")
+                        }
+                        IconButton(onClick = onUnpair) {
+                            Icon(Icons.Default.LinkOff, contentDescription = "Unpair")
+                        }
                     }
-                },
-                actions = {
-                    IconButton(onClick = onRediscover) {
-                        Icon(Icons.Default.Search, contentDescription = "Re-discover Desktop LS")
-                    }
-                    IconButton(onClick = onRefresh) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Resync")
-                    }
-                    IconButton(onClick = onUnpair) {
-                        Icon(Icons.Default.LinkOff, contentDescription = "Unpair")
-                    }
-                }
-            )
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
         },
         floatingActionButton = {
             FloatingActionButton(onClick = onCreateConversation) {
@@ -210,10 +221,13 @@ private fun ConversationRow(
     summary: ConversationSummary,
     onClick: () -> Unit
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
@@ -247,62 +261,96 @@ private fun ConversationRow(
                 StatusChip(status = summary.status)
             }
 
-            if (!summary.workspace.isNullOrBlank()) {
-                Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val workspaceLabel = cleanWorkspaceLabel(summary.workspace)
+                if (!workspaceLabel.isNullOrBlank()) {
+                    Text(
+                        text = workspaceLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Text(
+                        text = "•",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Text(
-                    text = summary.workspace,
+                    text = "${summary.stepCount} steps",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "${summary.stepCount} steps",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }
 
+private fun cleanWorkspaceLabel(raw: String?): String? {
+    if (raw.isNullOrBlank()) return null
+    val trimmed = raw.trim()
+        .removePrefix("file:///")
+        .removePrefix("file://")
+        .replace('\\', '/')
+        .trimEnd('/')
+    val segment = trimmed.substringAfterLast('/')
+    return segment.ifBlank { trimmed }
+}
+
+@Composable
+fun StatusDot(status: String) {
+    val dotColor = when (status) {
+        "waiting_for_approval" -> MaterialTheme.colorScheme.tertiary
+        "running" -> MaterialTheme.colorScheme.primary
+        "error" -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+    }
+    Box(
+        modifier = Modifier
+            .size(7.dp)
+            .clip(CircleShape)
+            .background(dotColor)
+    )
+}
+
 @Composable
 fun StatusChip(status: String) {
-    val (label, container, content) = when (status) {
-        "waiting_for_approval" -> Triple(
-            "Needs Approval",
-            MaterialTheme.colorScheme.tertiary,
-            MaterialTheme.colorScheme.onTertiary
-        )
-        "running" -> Triple(
-            "Running",
-            MaterialTheme.colorScheme.primaryContainer,
-            MaterialTheme.colorScheme.onPrimaryContainer
-        )
-        "error" -> Triple(
-            "Error",
-            MaterialTheme.colorScheme.errorContainer,
-            MaterialTheme.colorScheme.onErrorContainer
-        )
-        else -> Triple(
-            "Idle",
-            MaterialTheme.colorScheme.surfaceVariant,
-            MaterialTheme.colorScheme.onSurfaceVariant
-        )
+    val label = when (status) {
+        "waiting_for_approval" -> "Needs Approval"
+        "running" -> "Running"
+        "error" -> "Error"
+        else -> "Idle"
+    }
+    val textColor = when (status) {
+        "waiting_for_approval" -> MaterialTheme.colorScheme.tertiary
+        "running" -> MaterialTheme.colorScheme.primary
+        "error" -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Surface(
-        color = container,
-        shape = RoundedCornerShape(999.dp)
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Text(
-            text = label,
-            color = content,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+        ) {
+            StatusDot(status = status)
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = label,
+                color = textColor,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium
+            )
+        }
     }
 }

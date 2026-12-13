@@ -54,6 +54,8 @@ data class NormalizedStep(
     val commandOutput: String? = null,
     val filePath: String? = null,
     val diff: String? = null,
+    val diffAdditions: Int? = null,
+    val diffDeletions: Int? = null,
     val status: String? = null,
     val timestamp: String? = null,
     val pendingApproval: PendingApproval? = null
