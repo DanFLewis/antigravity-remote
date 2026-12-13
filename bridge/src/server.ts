@@ -204,12 +204,13 @@ const server = http.createServer(async (req, res) => {
         }
         const currentTraj =
           state.getCachedTrajectory(cascadeId) ?? (await state.refreshTrajectory(cascadeId));
+        const resolvedKind = currentTraj.pendingApproval?.kind ?? kind;
         await rpc.handleCascadeUserInteraction({
           cascadeId,
           trajectoryId: currentTraj.trajectoryId,
           stepIndex,
           approved,
-          kind,
+          kind: resolvedKind,
           commandLine: currentTraj.pendingApproval?.commandLine,
           responseText,
         });

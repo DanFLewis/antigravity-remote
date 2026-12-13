@@ -151,7 +151,12 @@ export class ConnectRpcClient {
       stepIndex,
     };
 
-    if (kind === 'file') {
+    if (kind === 'permission') {
+      interaction.permission = {
+        allow: approved,
+        scope: 'PERMISSION_SCOPE_ONCE',
+      };
+    } else if (kind === 'file') {
       interaction.filePermission = { allow: approved };
     } else if (responseText !== undefined) {
       interaction.freeform = { response: responseText };

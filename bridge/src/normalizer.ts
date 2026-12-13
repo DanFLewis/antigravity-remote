@@ -132,6 +132,60 @@ function extractPendingApproval(step: AnyRecord, index: number): PendingApproval
 
   if (!isWaiting) return undefined;
 
+  const reqInteraction = asRecord(step.requestedInteraction);
+  const permReq = asRecord(reqInteraction?.permission);
+  if (permReq) {
+    const resource = asRecord(permReq.resource);
+    const action = asString(resource?.action)?.toLowerCase() ?? '';
+    const target = asString(resource?.target);
+    const reason = asString(permReq.reason);
+    const actionDescription = asString(permReq.actionDescription);
+    const runCmd = asRecord(step.runCommand);
+
+    const commandLine =
+      action === 'command'
+        ? target ?? asString(runCmd?.commandLine) ?? asString(runCmd?.proposedCommandLine)
+        : undefined;
+    const isFileAction =
+      action.includes('file') ||
+      action.includes('read') ||
+      action.includes('write') ||
+      action.includes('edit');
+    const filePath = isFileAction ? (cleanFileUri(target) ?? target) : undefined;
+
+    const title =
+      action === 'command'
+        ? 'Approve Command'
+        : filePath
+          ? 'Approve File Access'
+          : actionDescription
+            ? `Approve: ${actionDescription}`
+            : 'Permission Required';
+
+    const details: string[] = [];
+    if (reason) {
+      details.push(reason);
+    } else if (actionDescription) {
+      details.push(actionDescription);
+    }
+    const cwd = asString(runCmd?.cwd);
+    if (cwd) {
+      details.push(`CWD: ${cwd}`);
+    } else if (!commandLine && target) {
+      details.push(`Target: ${cleanFileUri(target) ?? target}`);
+    }
+
+    return {
+      stepIndex: index,
+      kind: 'permission',
+      title,
+      description: details.join('\n') || 'Agent is waiting for permission.',
+      commandLine,
+      filePath,
+      rawInteraction: reqInteraction,
+    };
+  }
+
   const runCmd = asRecord(step.runCommand);
   if (runCmd) {
     const commandLine =
@@ -168,7 +222,6 @@ function extractPendingApproval(step: AnyRecord, index: number): PendingApproval
     };
   }
 
-  const reqInteraction = asRecord(step.requestedInteraction);
   return {
     stepIndex: index,
     kind: 'tool',
