@@ -214,6 +214,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectConversation(id: String?) {
+        _actionError.value = null
         _selectedConversationId.value = id
         bridge.watchConversation(id)
         if (id != null) {
@@ -224,6 +225,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _isRefreshing.value = false
             }
         }
+    }
+
+    fun clearError() {
+        _actionError.value = null
+        bridge.clearError()
     }
 
     fun refreshNow() {

@@ -142,6 +142,9 @@ class BridgeClient(private val scope: CoroutineScope) {
 
     fun clearError() {
         clearDisconnectBanner()
+        _bridgeStatus.value = _bridgeStatus.value?.let { status ->
+            if (status.lastError != null) status.copy(lastError = null) else status
+        }
     }
 
     private fun clearDisconnectBanner() {
@@ -277,6 +280,8 @@ class BridgeClient(private val scope: CoroutineScope) {
         activeWatchedId = conversationId
         if (conversationId != null) {
             sendWatchCommand(conversationId)
+        } else {
+            webSocket?.send("""{"type":"unwatch"}""")
         }
     }
 

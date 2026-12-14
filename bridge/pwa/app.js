@@ -1796,6 +1796,9 @@ function bindChatEvents() {
   document.getElementById('btn-back')?.addEventListener('click', () => {
     state.activeChatId = null;
     state.trajectory = null;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'unwatch' }));
+    }
     render();
     void refreshConversations();
   });

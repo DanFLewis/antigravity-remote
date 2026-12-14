@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
-import { ConnectRpcClient } from './connectrpc.js';
+import { ConnectRpcClient, isNotFoundError } from './connectrpc.js';
 import { normalizeTrajectory, normalizeTrajectoryList } from './normalizer.js';
 import type {
   BridgeEvent,
@@ -50,6 +50,7 @@ export class BridgeStateManager extends EventEmitter {
   private queuedByConversation = new Map<string, StoredQueuedMessage[]>();
   private flushingQueue = new Set<string>();
   private nextQueueSeq = 1;
+  private lastEmittedStatusKey = '';
   private pollTimer: NodeJS.Timeout | null = null;
   private polling = false;
 
@@ -69,13 +70,28 @@ export class BridgeStateManager extends EventEmitter {
     }
   }
 
-  watchConversation(id: string): void {
+  watchConversation(id: string, refreshNow = true): void {
     this.watchedIds.add(id);
-    void this.refreshTrajectory(id);
+    if (refreshNow) {
+      void this.refreshTrajectory(id).catch((err) => {
+        if (isNotFoundError(err)) {
+          this.watchedIds.delete(id);
+        }
+      });
+    }
   }
 
   unwatchConversation(id: string): void {
     this.watchedIds.delete(id);
+  }
+
+  private emitStatusIfChanged(): void {
+    const status = this.getStatus();
+    const key = `${status.connected}|${status.lastError ?? ''}|${status.server?.pid ?? ''}|${status.server?.port ?? ''}`;
+    if (key !== this.lastEmittedStatusKey) {
+      this.lastEmittedStatusKey = key;
+      this.pushEvent({ type: 'status', status });
+    }
   }
 
   getStatus(): BridgeStatus {
@@ -263,6 +279,7 @@ export class BridgeStateManager extends EventEmitter {
   async forceRediscover(): Promise<BridgeStatus> {
     await this.rpc.rediscover();
     const status = this.getStatus();
+    this.lastEmittedStatusKey = `${status.connected}|${status.lastError ?? ''}|${status.server?.pid ?? ''}|${status.server?.port ?? ''}`;
     this.pushEvent({ type: 'status', status });
     if (status.connected) {
       await this.pollOnce();
@@ -378,12 +395,8 @@ export class BridgeStateManager extends EventEmitter {
     if (this.polling) return;
     this.polling = true;
 
-    const wasConnected = Boolean(this.rpc.getServer());
     try {
       await this.refreshConversations();
-      if (!wasConnected) {
-        this.pushEvent({ type: 'status', status: this.getStatus() });
-      }
 
       // Refresh watched conversations, queued conversations, and active running/waiting conversations
       const idsToRefresh = new Set<string>([
@@ -399,14 +412,17 @@ export class BridgeStateManager extends EventEmitter {
       for (const id of idsToRefresh) {
         try {
           await this.refreshTrajectory(id);
-        } catch {
+        } catch (err) {
+          if (isNotFoundError(err)) {
+            // Drop vanished/subagent trajectories so polling does not loop on 404
+            this.watchedIds.delete(id);
+          }
           // Keep polling other conversations if one fails transiently
         }
       }
+      this.emitStatusIfChanged();
     } catch {
-      if (wasConnected) {
-        this.pushEvent({ type: 'status', status: this.getStatus() });
-      }
+      this.emitStatusIfChanged();
     } finally {
       this.polling = false;
     }

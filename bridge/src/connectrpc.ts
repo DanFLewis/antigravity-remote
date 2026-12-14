@@ -12,6 +12,25 @@ import type {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ORCHESTRATOR_CACHE_PATH = path.resolve(__dirname, '..', '.bridge-orchestrator.json');
 
+export class ConnectRpcError extends Error {
+  constructor(
+    public readonly method: string,
+    public readonly statusCode: number,
+    public readonly responseText: string
+  ) {
+    super(`ConnectRPC ${method} failed (HTTP ${statusCode}): ${responseText}`);
+    this.name = 'ConnectRpcError';
+  }
+}
+
+export function isNotFoundError(err: unknown): boolean {
+  if (err instanceof ConnectRpcError) {
+    return err.statusCode === 404 || /not_found/i.test(err.responseText);
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\(HTTP 404\)|not_found/i.test(msg);
+}
+
 /**
  * Self-healing ConnectRPC client for Antigravity's local LanguageServerService.
  * Automatically re-discovers the Windows Language Server if it restarts on a new port/token.
@@ -96,7 +115,7 @@ export class ConnectRpcClient {
         }
 
         const errText = JSON.stringify(res.data).slice(0, 400);
-        throw new Error(`ConnectRPC ${method} failed (HTTP ${res.statusCode}): ${errText}`);
+        throw new ConnectRpcError(method, res.statusCode, errText);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const isTransportErr =
@@ -106,7 +125,18 @@ export class ConnectRpcClient {
           server = await this.ensureConnected();
           continue;
         }
-        this.lastError = message;
+        const isAppClientErr =
+          err instanceof ConnectRpcError &&
+          err.statusCode >= 400 &&
+          err.statusCode < 500 &&
+          err.statusCode !== 401 &&
+          err.statusCode !== 403;
+        if (isAppClientErr) {
+          // Application-level 4xx (e.g. 404 trajectory not found) means LS itself is healthy.
+          this.lastError = null;
+        } else {
+          this.lastError = message;
+        }
         throw err;
       }
     }
