@@ -35,7 +35,16 @@ export interface NormalizedStep {
   attachments?: string[];
   status?: string;
   timestamp?: string;
+  isQueued?: boolean;
   pendingApproval?: PendingApproval;
+}
+
+export interface QueuedMessage {
+  stepIndex: number;
+  text: string;
+  attachments?: string[];
+  timestamp?: string;
+  status?: string;
 }
 
 export interface ConversationSummary {
@@ -61,6 +70,7 @@ export interface NormalizedTrajectory {
   status: ConversationStatus;
   updatedAt?: string;
   steps: NormalizedStep[];
+  queuedMessages?: QueuedMessage[];
   pendingApproval?: PendingApproval;
   rawStepCount: number;
 }
@@ -202,4 +212,16 @@ export interface UsageSummary {
   groups: QuotaGroup[];
   models: ModelOption[];
   description?: string;
+}
+
+export interface OrchestratorSettings {
+  orchestratorModel?: string;
+  orchestratorExecutorModel?: string;
+  defaultModel?: string;
+}
+
+export interface OrchestratorSettingsState {
+  settings: OrchestratorSettings;
+  presets: ModelOption[];
+  models: ModelOption[];
 }

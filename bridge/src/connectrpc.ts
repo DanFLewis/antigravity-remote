@@ -1,5 +1,16 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { discoverAntigravityServer, postConnectRpc } from './discovery.js';
-import type { ContextAttachment, DiscoveredServer, MediaAttachment } from './types.js';
+import type {
+  ContextAttachment,
+  DiscoveredServer,
+  MediaAttachment,
+  OrchestratorSettings,
+} from './types.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ORCHESTRATOR_CACHE_PATH = path.resolve(__dirname, '..', '.bridge-orchestrator.json');
 
 /**
  * Self-healing ConnectRPC client for Antigravity's local LanguageServerService.
@@ -131,6 +142,104 @@ export class ConnectRpcClient {
     return this.call('RetrieveUserQuotaSummary', {});
   }
 
+  async getOrchestratorSettings(): Promise<OrchestratorSettings> {
+    let fromCache: OrchestratorSettings = {};
+    try {
+      if (fs.existsSync(ORCHESTRATOR_CACHE_PATH)) {
+        const parsed = JSON.parse(
+          fs.readFileSync(ORCHESTRATOR_CACHE_PATH, 'utf8')
+        ) as OrchestratorSettings;
+        fromCache = {
+          orchestratorModel: parsed.orchestratorModel || undefined,
+          orchestratorExecutorModel: parsed.orchestratorExecutorModel || undefined,
+        };
+      }
+    } catch {
+      // Ignore corrupt cache file
+    }
+
+    try {
+      const cfg = await this.call<Record<string, unknown>>('JetboxReadUserConfig', {});
+      const userConfig =
+        cfg.userConfig && typeof cfg.userConfig === 'object'
+          ? (cfg.userConfig as Record<string, unknown>)
+          : cfg;
+      const userSettings =
+        userConfig.userSettings && typeof userConfig.userSettings === 'object'
+          ? (userConfig.userSettings as Record<string, unknown>)
+          : {};
+      return {
+        orchestratorModel:
+          typeof userSettings.orchestratorModel === 'string' && userSettings.orchestratorModel
+            ? userSettings.orchestratorModel
+            : fromCache.orchestratorModel,
+        orchestratorExecutorModel:
+          typeof userSettings.orchestratorExecutorModel === 'string' &&
+          userSettings.orchestratorExecutorModel
+            ? userSettings.orchestratorExecutorModel
+            : fromCache.orchestratorExecutorModel,
+      };
+    } catch {
+      return fromCache;
+    }
+  }
+
+  async updateOrchestratorSettings(
+    update: OrchestratorSettings
+  ): Promise<OrchestratorSettings> {
+    const current = await this.getOrchestratorSettings();
+    const next: OrchestratorSettings = {
+      orchestratorModel:
+        update.orchestratorModel !== undefined
+          ? update.orchestratorModel || undefined
+          : current.orchestratorModel,
+      orchestratorExecutorModel:
+        update.orchestratorExecutorModel !== undefined
+          ? update.orchestratorExecutorModel || undefined
+          : current.orchestratorExecutorModel,
+    };
+
+    try {
+      fs.writeFileSync(ORCHESTRATOR_CACHE_PATH, JSON.stringify(next, null, 2), { mode: 0o600 });
+    } catch {
+      // Ignore filesystem write issues
+    }
+
+    try {
+      const raw = await this.call<Record<string, unknown>>('JetboxReadUserConfig', {});
+      const existingUserConfig =
+        raw.userConfig && typeof raw.userConfig === 'object'
+          ? { ...(raw.userConfig as Record<string, unknown>) }
+          : {};
+      const existingSettings =
+        existingUserConfig.userSettings && typeof existingUserConfig.userSettings === 'object'
+          ? { ...(existingUserConfig.userSettings as Record<string, unknown>) }
+          : {};
+
+      if (next.orchestratorModel) {
+        existingSettings.orchestratorModel = next.orchestratorModel;
+      } else {
+        delete existingSettings.orchestratorModel;
+      }
+      if (next.orchestratorExecutorModel) {
+        existingSettings.orchestratorExecutorModel = next.orchestratorExecutorModel;
+      } else {
+        delete existingSettings.orchestratorExecutorModel;
+      }
+
+      await this.call('JetboxWriteState', {
+        userConfig: {
+          ...existingUserConfig,
+          userSettings: existingSettings,
+        },
+      });
+    } catch {
+      // Cache fallback still persists across bridge restarts
+    }
+
+    return next;
+  }
+
   getPermissionSettings(): Promise<Record<string, unknown>> {
     return this.call('GetPermissionSettings', {});
   }
@@ -163,6 +272,8 @@ export class ConnectRpcClient {
     text: string,
     options?: {
       model?: string;
+      orchestratorExecutorModel?: string;
+      deliveryStrategy?: 'when_idle' | 'next_invocation';
       media?: MediaAttachment[];
       contextItems?: ContextAttachment[];
       extraConfig?: Record<string, unknown>;
@@ -209,6 +320,12 @@ export class ConnectRpcClient {
       ...(options?.extraConfig ?? {}),
     };
 
+    if (options?.deliveryStrategy === 'when_idle') {
+      payload.deliveryStrategy = 'MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE';
+    } else if (options?.deliveryStrategy === 'next_invocation') {
+      payload.deliveryStrategy = 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION';
+    }
+
     if (options?.media && options.media.length > 0) {
       payload.media = options.media.map((m) => ({
         mimeType: m.mimeType,
@@ -218,17 +335,24 @@ export class ConnectRpcClient {
       }));
     }
 
-    if (options?.model) {
-      payload.cascadeConfig = {
-        plannerConfig: {
-          requestedModel: {
-            model: options.model,
-          },
-        },
-      };
+    if (options?.model || options?.orchestratorExecutorModel) {
+      const plannerConfig: Record<string, unknown> = {};
+      if (options.model) {
+        plannerConfig.requestedModel = { model: options.model };
+      }
+      if (options.orchestratorExecutorModel) {
+        plannerConfig.planExecuteConfig = {
+          executionModel: options.orchestratorExecutorModel,
+        };
+      }
+      payload.cascadeConfig = { plannerConfig };
     }
 
     return this.call('SendUserCascadeMessage', payload, 30_000);
+  }
+
+  deleteQueuedUserInputStep(cascadeId: string, stepIndex: number): Promise<Record<string, unknown>> {
+    return this.call('DeleteQueuedUserInputStep', { cascadeId, stepIndex });
   }
 
   handleCascadeUserInteraction(params: {

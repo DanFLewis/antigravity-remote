@@ -12,10 +12,15 @@ import com.agyremote.app.model.MediaAttachmentPayload
 import com.agyremote.app.model.ModelOption
 import com.agyremote.app.model.ModelsResponse
 import com.agyremote.app.model.NormalizedTrajectory
+import com.agyremote.app.model.OrchestratorSettings
+import com.agyremote.app.model.OrchestratorSettingsState
 import com.agyremote.app.model.PairingPayload
 import com.agyremote.app.model.PermissionSettingsState
+import com.agyremote.app.model.QueueDeleteRequest
+import com.agyremote.app.model.QueueSendNowRequest
 import com.agyremote.app.model.SendMessageRequest
 import com.agyremote.app.model.TrajectoryResponse
+import com.agyremote.app.model.UpdateOrchestratorRequest
 import com.agyremote.app.model.UpdatePermissionRequest
 import com.agyremote.app.model.UsageSummary
 import kotlinx.coroutines.CoroutineScope
@@ -110,6 +115,9 @@ class BridgeClient(private val scope: CoroutineScope) {
 
     private val _usageSummary = MutableStateFlow<UsageSummary?>(null)
     val usageSummary: StateFlow<UsageSummary?> = _usageSummary.asStateFlow()
+
+    private val _orchestratorSettings = MutableStateFlow<OrchestratorSettingsState?>(null)
+    val orchestratorSettings: StateFlow<OrchestratorSettingsState?> = _orchestratorSettings.asStateFlow()
 
     fun configure(newPairing: PairingPayload) {
         val changed = pairing != newPairing
@@ -294,6 +302,7 @@ class BridgeClient(private val scope: CoroutineScope) {
         runCatching { fetchModels() }
         runCatching { fetchPermissions() }
         runCatching { fetchUsage() }
+        runCatching { fetchOrchestratorSettings() }
         activeWatchedId?.let { id ->
             runCatching { fetchTrajectory(id) }
         }
@@ -330,6 +339,31 @@ class BridgeClient(private val scope: CoroutineScope) {
         val body = executeRequest(cfg.url, cfg.token, "POST", "/api/permissions", payload)
         return json.decodeFromString<PermissionSettingsState>(body).also {
             _permissionSettings.value = it
+        }
+    }
+
+    suspend fun fetchOrchestratorSettings(): OrchestratorSettingsState {
+        val cfg = requirePairing()
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/orchestrator")
+        return json.decodeFromString<OrchestratorSettingsState>(body).also {
+            _orchestratorSettings.value = it
+        }
+    }
+
+    suspend fun updateOrchestratorSettings(
+        orchestratorModel: String?,
+        orchestratorExecutorModel: String?
+    ): OrchestratorSettingsState {
+        val cfg = requirePairing()
+        val payload = json.encodeToString(
+            UpdateOrchestratorRequest(
+                orchestratorModel = orchestratorModel.orEmpty(),
+                orchestratorExecutorModel = orchestratorExecutorModel.orEmpty()
+            )
+        )
+        val body = executeRequest(cfg.url, cfg.token, "POST", "/api/orchestrator", payload)
+        return json.decodeFromString<OrchestratorSettingsState>(body).also {
+            _orchestratorSettings.value = it
         }
     }
 
@@ -405,6 +439,8 @@ class BridgeClient(private val scope: CoroutineScope) {
         id: String,
         text: String,
         model: String? = null,
+        deliveryStrategy: String? = null,
+        orchestratorExecutorModel: String? = null,
         media: List<MediaAttachmentPayload> = emptyList(),
         contextItems: List<ContextAttachmentPayload> = emptyList()
     ): NormalizedTrajectory {
@@ -414,11 +450,40 @@ class BridgeClient(private val scope: CoroutineScope) {
             SendMessageRequest(
                 text = text,
                 model = model,
+                deliveryStrategy = deliveryStrategy,
+                orchestratorExecutorModel = orchestratorExecutorModel,
                 media = media,
                 contextItems = contextItems
             )
         )
         val body = executeRequest(cfg.url, cfg.token, "POST", "/api/conversations/$encoded/messages", payload)
+        val parsed = json.decodeFromString<TrajectoryResponse>(body)
+        if (parsed.seq > lastSeq) lastSeq = parsed.seq
+        _trajectories.value = _trajectories.value + (parsed.trajectory.id to parsed.trajectory)
+        return parsed.trajectory
+    }
+
+    suspend fun deleteQueuedMessage(id: String, stepIndex: Int): NormalizedTrajectory {
+        val cfg = requirePairing()
+        val encoded = URLEncoder.encode(id, "UTF-8")
+        val payload = json.encodeToString(QueueDeleteRequest(stepIndex = stepIndex))
+        val body = executeRequest(cfg.url, cfg.token, "POST", "/api/conversations/$encoded/queue/delete", payload)
+        val parsed = json.decodeFromString<TrajectoryResponse>(body)
+        if (parsed.seq > lastSeq) lastSeq = parsed.seq
+        _trajectories.value = _trajectories.value + (parsed.trajectory.id to parsed.trajectory)
+        return parsed.trajectory
+    }
+
+    suspend fun sendQueuedMessageNow(
+        id: String,
+        stepIndex: Int,
+        text: String? = null,
+        model: String? = null
+    ): NormalizedTrajectory {
+        val cfg = requirePairing()
+        val encoded = URLEncoder.encode(id, "UTF-8")
+        val payload = json.encodeToString(QueueSendNowRequest(stepIndex = stepIndex, text = text, model = model))
+        val body = executeRequest(cfg.url, cfg.token, "POST", "/api/conversations/$encoded/queue/send-now", payload)
         val parsed = json.decodeFromString<TrajectoryResponse>(body)
         if (parsed.seq > lastSeq) lastSeq = parsed.seq
         _trajectories.value = _trajectories.value + (parsed.trajectory.id to parsed.trajectory)

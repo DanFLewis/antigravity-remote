@@ -19,6 +19,7 @@ import com.agyremote.app.model.DraftAttachment
 import com.agyremote.app.model.MediaAttachmentPayload
 import com.agyremote.app.model.ModelOption
 import com.agyremote.app.model.NormalizedTrajectory
+import com.agyremote.app.model.OrchestratorSettingsState
 import com.agyremote.app.model.PairingPayload
 import com.agyremote.app.model.PermissionSettingsState
 import com.agyremote.app.model.UpdateInfo
@@ -83,6 +84,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val defaultModel: StateFlow<String?> = bridge.defaultModel
     val permissionSettings: StateFlow<PermissionSettingsState?> = bridge.permissionSettings
     val usageSummary: StateFlow<UsageSummary?> = bridge.usageSummary
+    val orchestratorSettings: StateFlow<OrchestratorSettingsState?> = bridge.orchestratorSettings
 
     init {
         _pairing.value?.let { saved ->
@@ -265,6 +267,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedModelId.value = modelId
     }
 
+    fun updateOrchestratorSettings(orchestratorModel: String?, orchestratorExecutorModel: String?) {
+        viewModelScope.launch {
+            _actionError.value = null
+            runCatching {
+                bridge.updateOrchestratorSettings(orchestratorModel, orchestratorExecutorModel)
+            }.onFailure { _actionError.value = it.message }
+        }
+    }
+
     fun refreshUsage() {
         viewModelScope.launch {
             runCatching { bridge.fetchUsage() }
@@ -432,6 +443,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val mediaList = drafts.mapNotNull { it.media }
         val contextList = drafts.mapNotNull { it.context }
         val modelToSend = _selectedModelId.value
+        val curStatus = trajectories.value[conversationId]?.status
+        val strategy = if (curStatus == "running" || curStatus == "waiting_for_approval") "when_idle" else null
+        val execModel = orchestratorSettings.value?.settings?.orchestratorExecutorModel
 
         viewModelScope.launch {
             _isSending.value = true
@@ -441,6 +455,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     id = conversationId,
                     text = trimmed,
                     model = modelToSend,
+                    deliveryStrategy = strategy,
+                    orchestratorExecutorModel = execModel,
                     media = mediaList,
                     contextItems = contextList
                 )
@@ -449,6 +465,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure {
                 _actionError.value = it.message
             }
+            _isSending.value = false
+        }
+    }
+
+    fun sendQueuedMessageNow(conversationId: String, stepIndex: Int, text: String? = null) {
+        viewModelScope.launch {
+            _isSending.value = true
+            _actionError.value = null
+            runCatching {
+                bridge.sendQueuedMessageNow(
+                    id = conversationId,
+                    stepIndex = stepIndex,
+                    text = text,
+                    model = _selectedModelId.value
+                )
+            }.onFailure { _actionError.value = it.message }
+            _isSending.value = false
+        }
+    }
+
+    fun deleteQueuedMessage(conversationId: String, stepIndex: Int) {
+        viewModelScope.launch {
+            _isSending.value = true
+            _actionError.value = null
+            runCatching { bridge.deleteQueuedMessage(conversationId, stepIndex) }
+                .onFailure { _actionError.value = it.message }
             _isSending.value = false
         }
     }

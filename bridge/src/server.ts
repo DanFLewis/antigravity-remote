@@ -17,6 +17,8 @@ import type {
   ContextCatalogEntry,
   MediaAttachment,
   ModelOption,
+  OrchestratorSettings,
+  OrchestratorSettingsState,
   PairingPayload,
   PermissionPresetOption,
   PermissionSettingsState,
@@ -563,6 +565,49 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // GET /api/orchestrator & POST /api/orchestrator
+    if (req.method === 'GET' && url.pathname === '/api/orchestrator') {
+      const [rawModelsRes, settingsRes] = await Promise.allSettled([
+        rpc.getCascadeModelConfigData(),
+        rpc.getOrchestratorSettings(),
+      ]);
+      const models =
+        rawModelsRes.status === 'fulfilled' ? extractModelCatalog(rawModelsRes.value).models : [];
+      const presets = models.filter((m) => /orchestrator/i.test(m.label));
+      const settings: OrchestratorSettings =
+        settingsRes.status === 'fulfilled' ? settingsRes.value : {};
+      const payload: OrchestratorSettingsState = { settings, presets, models };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/orchestrator') {
+      const body = await readJsonBody(req);
+      const orchestratorModel =
+        typeof body.orchestratorModel === 'string'
+          ? body.orchestratorModel.trim()
+          : body.orchestratorModel === null
+            ? ''
+            : undefined;
+      const orchestratorExecutorModel =
+        typeof body.orchestratorExecutorModel === 'string'
+          ? body.orchestratorExecutorModel.trim()
+          : body.orchestratorExecutorModel === null
+            ? ''
+            : undefined;
+
+      const updated = await rpc.updateOrchestratorSettings({
+        orchestratorModel,
+        orchestratorExecutorModel,
+      });
+      const rawModels = await rpc.getCascadeModelConfigData().catch(() => ({}));
+      const models = extractModelCatalog(rawModels as Record<string, unknown>).models;
+      const presets = models.filter((m) => /orchestrator/i.test(m.label));
+      const payload: OrchestratorSettingsState = { settings: updated, presets, models };
+      sendJson(res, 200, payload);
+      return;
+    }
+
     // GET /api/permissions
     if (req.method === 'GET' && url.pathname === '/api/permissions') {
       const rawPerms = await rpc.getPermissionSettings();
@@ -767,7 +812,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Conversation-scoped routes: /api/conversations/:id[/:action]
-    const convMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)(?:\/([^/]+))?$/);
+    const convMatch = url.pathname.match(/^\/api\/conversations\/([^/]+)(?:\/(.+))?$/);
     if (convMatch) {
       const cascadeId = decodeURIComponent(convMatch[1]);
       const action = convMatch[2];
@@ -783,6 +828,15 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req, 25 * 1024 * 1024);
         const text = typeof body.text === 'string' ? body.text.trim() : '';
         const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+        const requestedStrategy =
+          body.deliveryStrategy === 'when_idle' || body.deliveryStrategy === 'next_invocation'
+            ? body.deliveryStrategy
+            : undefined;
+        const explicitExecutor =
+          typeof body.orchestratorExecutorModel === 'string' &&
+          body.orchestratorExecutorModel.trim()
+            ? body.orchestratorExecutorModel.trim()
+            : undefined;
         const rawMedia = Array.isArray(body.media) ? body.media : [];
         const rawContext = Array.isArray(body.contextItems) ? body.contextItems : [];
 
@@ -817,7 +871,87 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         state.watchConversation(cascadeId);
-        await rpc.sendUserCascadeMessage(cascadeId, text, { model, media, contextItems });
+        const currentTraj = state.getCachedTrajectory(cascadeId);
+        const isBusy =
+          currentTraj?.status === 'running' || currentTraj?.status === 'waiting_for_approval';
+        const deliveryStrategy = requestedStrategy ?? (isBusy ? 'when_idle' : undefined);
+
+        let orchestratorExecutorModel = explicitExecutor;
+        if (!orchestratorExecutorModel) {
+          const orchSettings = await rpc.getOrchestratorSettings().catch(() => ({} as OrchestratorSettings));
+          orchestratorExecutorModel = orchSettings.orchestratorExecutorModel;
+        }
+
+        await rpc.sendUserCascadeMessage(cascadeId, text, {
+          model,
+          orchestratorExecutorModel,
+          deliveryStrategy,
+          media,
+          contextItems,
+        });
+        const trajectory = await state.refreshTrajectory(cascadeId);
+        sendJson(res, 200, { ok: true, seq: state.getStatus().seq, trajectory });
+        return;
+      }
+
+      if (req.method === 'POST' && action === 'queue/delete') {
+        const body = await readJsonBody(req);
+        const stepIndex = typeof body.stepIndex === 'number' ? body.stepIndex : -1;
+        if (stepIndex < 0) {
+          sendJson(res, 400, { error: 'Valid stepIndex is required.' });
+          return;
+        }
+        await rpc.deleteQueuedUserInputStep(cascadeId, stepIndex);
+        const trajectory = await state.refreshTrajectory(cascadeId);
+        sendJson(res, 200, { ok: true, seq: state.getStatus().seq, trajectory });
+        return;
+      }
+
+      if (req.method === 'POST' && action === 'queue/send-now') {
+        const body = await readJsonBody(req);
+        const stepIndex = typeof body.stepIndex === 'number' ? body.stepIndex : -1;
+        const model =
+          typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
+        if (stepIndex < 0) {
+          sendJson(res, 400, { error: 'Valid stepIndex is required.' });
+          return;
+        }
+        const rawTraj = await rpc.getCascadeTrajectory(cascadeId);
+        const trajObj =
+          rawTraj.trajectory && typeof rawTraj.trajectory === 'object'
+            ? (rawTraj.trajectory as Record<string, unknown>)
+            : rawTraj;
+        const rawSteps = Array.isArray(trajObj.steps) ? trajObj.steps : [];
+        const step = rawSteps[stepIndex] as Record<string, unknown> | undefined;
+        const userInput =
+          step?.userInput && typeof step.userInput === 'object'
+            ? (step.userInput as Record<string, unknown>)
+            : null;
+
+        let text = typeof body.text === 'string' ? body.text.trim() : '';
+        if (!text && userInput) {
+          if (typeof userInput.userResponse === 'string') {
+            text = userInput.userResponse;
+          } else if (typeof userInput.text === 'string') {
+            text = userInput.text;
+          } else if (Array.isArray(userInput.items)) {
+            text = userInput.items
+              .map((it) => {
+                const rec = it && typeof it === 'object' ? (it as Record<string, unknown>) : null;
+                return typeof rec?.text === 'string' ? rec.text : '';
+              })
+              .filter(Boolean)
+              .join('\n');
+          }
+        }
+
+        await rpc.deleteQueuedUserInputStep(cascadeId, stepIndex);
+        if (text) {
+          await rpc.sendUserCascadeMessage(cascadeId, text, {
+            model,
+            deliveryStrategy: 'next_invocation',
+          });
+        }
         const trajectory = await state.refreshTrajectory(cascadeId);
         sendJson(res, 200, { ok: true, seq: state.getStatus().seq, trajectory });
         return;

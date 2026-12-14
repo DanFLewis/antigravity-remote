@@ -16,6 +16,7 @@ const ICONS = {
   chevron: `<svg class="trace-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`,
   spark: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/></svg>`,
   usage: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/></svg>`,
+  tune: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`,
   close: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>`,
 };
 
@@ -35,6 +36,9 @@ const state = {
   selectedModel: null,
   permissions: null,
   usageSummary: null,
+  orchestratorState: null,
+  showOrchestratorPanel: false,
+  pickingOrchestratorRole: null, // 'orchestrator' | 'executor' | null
   pushSupported: 'serviceWorker' in navigator && 'PushManager' in window && window.isSecureContext,
   pushSubscribed: false,
   pushEndpoint: null,
@@ -305,12 +309,13 @@ async function bootstrapData() {
   if (!state.token) return;
   connectWebSocket();
   try {
-    const [statusData, convData, permData, modelData, usageData] = await Promise.allSettled([
+    const [statusData, convData, permData, modelData, usageData, orchData] = await Promise.allSettled([
       apiFetch('/api/status'),
       apiFetch(`/api/conversations?includeArchived=${state.includeArchived ? 'true' : 'false'}`),
       apiFetch('/api/permissions'),
       apiFetch('/api/models'),
       apiFetch('/api/usage'),
+      apiFetch('/api/orchestrator'),
     ]);
 
     if (statusData.status === 'fulfilled') state.status = statusData.value;
@@ -326,6 +331,7 @@ async function bootstrapData() {
       }
     }
     if (usageData.status === 'fulfilled') state.usageSummary = usageData.value;
+    if (orchData.status === 'fulfilled') state.orchestratorState = orchData.value;
 
     if (state.activeChatId) {
       await refreshActiveChat(true);
@@ -419,9 +425,13 @@ async function sendMessage() {
   render();
 
   try {
+    const status = state.trajectory?.status;
+    const isBusy = status === 'running' || status === 'waiting_for_approval';
     const payload = {
       text,
       model: state.selectedModel || undefined,
+      deliveryStrategy: isBusy ? 'when_idle' : undefined,
+      orchestratorExecutorModel: state.orchestratorState?.settings?.orchestratorExecutorModel || undefined,
       media: state.pendingMedia.length > 0 ? state.pendingMedia : undefined,
       contextItems: state.pendingContext.length > 0 ? state.pendingContext : undefined,
     };
@@ -443,6 +453,66 @@ async function sendMessage() {
   } finally {
     state.sending = false;
     render();
+  }
+}
+
+async function deleteQueuedMessage(stepIndex) {
+  if (!state.activeChatId || state.sending) return;
+  try {
+    const res = await apiFetch(
+      `/api/conversations/${encodeURIComponent(state.activeChatId)}/queue/delete`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ stepIndex }),
+      }
+    );
+    if (res.trajectory) state.trajectory = res.trajectory;
+    render();
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to delete queued message');
+  }
+}
+
+async function sendQueuedMessageNow(stepIndex, text) {
+  if (!state.activeChatId || state.sending) return;
+  state.sending = true;
+  render();
+  try {
+    const res = await apiFetch(
+      `/api/conversations/${encodeURIComponent(state.activeChatId)}/queue/send-now`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          stepIndex,
+          text,
+          model: state.selectedModel || undefined,
+        }),
+      }
+    );
+    if (res.trajectory) state.trajectory = res.trajectory;
+    showToast('Sending now');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to send now');
+  } finally {
+    state.sending = false;
+    render();
+  }
+}
+
+async function updateOrchestratorConfig(orchestratorModel, orchestratorExecutorModel) {
+  try {
+    state.orchestratorState = await apiFetch('/api/orchestrator', {
+      method: 'POST',
+      body: JSON.stringify({
+        orchestratorModel: orchestratorModel ?? '',
+        orchestratorExecutorModel: orchestratorExecutorModel ?? '',
+      }),
+    });
+    state.pickingOrchestratorRole = null;
+    showToast('Orchestrator settings updated');
+    renderModal();
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to update orchestrator');
   }
 }
 
@@ -1002,6 +1072,30 @@ function renderChatView() {
     `
     : '';
 
+  const queuedList = traj?.queuedMessages || [];
+  const queuedHtml = queuedList
+    .map(
+      (q) => `
+      <div class="queue-bar">
+        <div class="queue-head">Queued • Sends after current work finishes</div>
+        ${q.text ? `<div class="queue-preview">${escapeHtml(q.text)}</div>` : ''}
+        ${
+          q.attachments?.length
+            ? `<div class="queue-att">Attachments: ${escapeHtml(q.attachments.join(', '))}</div>`
+            : ''
+        }
+        <div class="queue-actions">
+          <button type="button" class="secondary-btn" data-queue-edit="${q.stepIndex}">Edit</button>
+          <button type="button" class="secondary-btn" data-queue-delete="${q.stepIndex}" style="color:var(--red);">Delete</button>
+          <button type="button" class="primary-btn" data-queue-send-now="${q.stepIndex}" style="height:32px; flex:1;">Send Now</button>
+        </div>
+      </div>
+    `
+    )
+    .join('');
+
+  const isBusy = status === 'running' || status === 'waiting_for_approval';
+
   const attChips = [
     ...state.pendingMedia.map(
       (m, idx) => `
@@ -1056,6 +1150,7 @@ function renderChatView() {
     </div>
 
     ${approvalHtml}
+    ${queuedHtml}
 
     <div class="composer-outer">
       ${attChips ? `<div class="attachment-strip">${attChips}</div>` : ''}
@@ -1064,7 +1159,7 @@ function renderChatView() {
           id="composer-input"
           class="composer-input"
           rows="1"
-          placeholder="Ask Antigravity…"
+          placeholder="${isBusy ? 'Queue follow-up message…' : 'Ask Antigravity…'}"
         >${escapeHtml(state.draftText)}</textarea>
         <div class="composer-toolbar">
           <button type="button" class="composer-plus" data-open-modal="context" title="Add context or file">${ICONS.plus}</button>
@@ -1144,39 +1239,143 @@ function renderModal() {
   }
 
   if (state.modal === 'models') {
+    const orchSettings = state.orchestratorState?.settings || {};
+    const nonOrch = state.models.filter((m) => !/orchestrator/i.test(m.label));
+    const orchModels = state.models.filter((m) => /orchestrator/i.test(m.label));
+    const picking = state.pickingOrchestratorRole;
+
+    const findModelLabel = (id) =>
+      state.models.find((m) => m.id === id)?.label || 'Auto / Preset Default';
+
+    const renderModelRow = (m) => {
+      const quota =
+        typeof m.remainingFraction === 'number'
+          ? `${Math.round(m.remainingFraction * 100)}% quota`
+          : '';
+      const sub = [m.tagTitle, quota].filter(Boolean).join(' • ');
+      return `
+        <button type="button" class="sheet-row ${m.id === state.selectedModel ? 'selected' : ''}" data-select-model="${escapeHtml(m.id)}">
+          <div class="sheet-row-main">
+            <div class="sheet-row-title">${escapeHtml(m.label)}</div>
+            ${sub ? `<div class="sheet-row-sub">${escapeHtml(sub)}</div>` : ''}
+          </div>
+        </button>
+      `;
+    };
+
+    let bodyHtml = '';
+    if (picking) {
+      const activeId =
+        picking === 'orchestrator'
+          ? orchSettings.orchestratorModel || ''
+          : orchSettings.orchestratorExecutorModel || '';
+      bodyHtml = `
+        <button type="button" class="sheet-row ${!activeId ? 'selected' : ''}" data-pick-orch-value="">
+          <div class="sheet-row-main"><div class="sheet-row-title">Auto / Preset Default</div></div>
+        </button>
+        ${nonOrch
+          .map(
+            (m) => `
+              <button type="button" class="sheet-row ${m.id === activeId ? 'selected' : ''}" data-pick-orch-value="${escapeHtml(m.id)}">
+                <div class="sheet-row-main"><div class="sheet-row-title">${escapeHtml(m.label)}</div></div>
+              </button>
+            `
+          )
+          .join('')}
+      `;
+    } else {
+      const orchPanel = state.showOrchestratorPanel
+        ? `
+          <div class="card" style="padding:12px; margin-bottom:8px;">
+            <div style="font-weight:600; font-size:13.5px;">Orchestrator Options</div>
+            <div style="font-size:12px; color:var(--text-muted); margin-top:2px; margin-bottom:8px;">
+              Configure planner & offloaded executor models for Orchestrator runs.
+            </div>
+            <div style="display:flex; flex-direction:column; gap:6px;">
+              <button type="button" class="sheet-row" data-pick-orch-role="orchestrator">
+                <div class="sheet-row-main">
+                  <div class="sheet-row-sub" style="margin-top:0;">Orchestrator Model</div>
+                  <div class="sheet-row-title">${escapeHtml(findModelLabel(orchSettings.orchestratorModel))}</div>
+                </div>
+                ${ICONS.chevron}
+              </button>
+              <button type="button" class="sheet-row" data-pick-orch-role="executor">
+                <div class="sheet-row-main">
+                  <div class="sheet-row-sub" style="margin-top:0;">Executor Model (Offload)</div>
+                  <div class="sheet-row-title">${escapeHtml(findModelLabel(orchSettings.orchestratorExecutorModel))}</div>
+                </div>
+                ${ICONS.chevron}
+              </button>
+            </div>
+          </div>
+        `
+        : '';
+
+      bodyHtml =
+        state.models.length === 0
+          ? `<div class="empty-state">No models loaded yet.</div>`
+          : `
+            ${orchPanel}
+            ${
+              orchModels.length > 0
+                ? `<div style="font-size:11.5px; font-weight:600; color:var(--accent); margin:2px 2px 0;">Orchestrator</div>
+                   ${orchModels.map(renderModelRow).join('')}
+                   <div style="font-size:11.5px; font-weight:600; color:var(--text-muted); margin:8px 2px 0;">All Models</div>`
+                : ''
+            }
+            ${nonOrch.map(renderModelRow).join('')}
+          `;
+    }
+
     modalRoot.innerHTML = `
       <div class="modal-backdrop" data-close-modal="1">
         <div class="sheet" onclick="event.stopPropagation()">
           <div class="sheet-header">
-            <span class="sheet-title">Select Model</span>
-            <button type="button" class="icon-btn" data-close-modal="1">${ICONS.close}</button>
+            <span class="sheet-title">${
+              picking === 'orchestrator'
+                ? 'Select Orchestrator Model'
+                : picking === 'executor'
+                  ? 'Select Executor Model'
+                  : 'Select Model'
+            }</span>
+            <div style="display:flex; align-items:center; gap:6px;">
+              ${
+                picking
+                  ? `<button type="button" class="pill-btn" id="btn-orch-back">Back</button>`
+                  : `<button type="button" class="pill-btn ${state.showOrchestratorPanel ? 'active' : ''}" id="btn-toggle-orch-opts">${ICONS.tune}<span>Orchestrator</span></button>`
+              }
+              <button type="button" class="icon-btn" data-close-modal="1" aria-label="Close">${ICONS.close}</button>
+            </div>
           </div>
-          <div class="sheet-body">
-            ${
-              state.models.length === 0
-                ? `<div class="empty-state">No models loaded yet.</div>`
-                : state.models
-                    .map((m) => {
-                      const quota =
-                        typeof m.remainingFraction === 'number'
-                          ? `${Math.round(m.remainingFraction * 100)}% quota`
-                          : '';
-                      const sub = [m.tagTitle, quota].filter(Boolean).join(' • ');
-                      return `
-                        <button type="button" class="sheet-row ${m.id === state.selectedModel ? 'selected' : ''}" data-select-model="${escapeHtml(m.id)}">
-                          <div class="sheet-row-main">
-                            <div class="sheet-row-title">${escapeHtml(m.label)}</div>
-                            ${sub ? `<div class="sheet-row-sub">${escapeHtml(sub)}</div>` : ''}
-                          </div>
-                        </button>
-                      `;
-                    })
-                    .join('')
-            }
-          </div>
+          <div class="sheet-body">${bodyHtml}</div>
         </div>
       </div>
     `;
+
+    document.getElementById('btn-toggle-orch-opts')?.addEventListener('click', () => {
+      state.showOrchestratorPanel = !state.showOrchestratorPanel;
+      renderModal();
+    });
+    document.getElementById('btn-orch-back')?.addEventListener('click', () => {
+      state.pickingOrchestratorRole = null;
+      renderModal();
+    });
+    modalRoot.querySelectorAll('[data-pick-orch-role]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.pickingOrchestratorRole = btn.getAttribute('data-pick-orch-role');
+        renderModal();
+      });
+    });
+    modalRoot.querySelectorAll('[data-pick-orch-value]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const val = btn.getAttribute('data-pick-orch-value') ?? '';
+        if (state.pickingOrchestratorRole === 'orchestrator') {
+          void updateOrchestratorConfig(val, orchSettings.orchestratorExecutorModel ?? '');
+        } else {
+          void updateOrchestratorConfig(orchSettings.orchestratorModel ?? '', val);
+        }
+      });
+    });
     modalRoot.querySelectorAll('[data-select-model]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.selectedModel = btn.getAttribute('data-select-model');
@@ -1273,7 +1472,7 @@ function renderModal() {
             </div>
             <div style="display:flex; align-items:center; gap:4px;">
               <button type="button" class="icon-btn" id="btn-refresh-usage" title="Refresh usage">${ICONS.refresh}</button>
-              <button type="button" class="icon-btn" data-close-modal="1">${ICONS.close}</button>
+              <button type="button" class="icon-btn" data-close-modal="1" aria-label="Close">${ICONS.close}</button>
             </div>
           </div>
           <div class="sheet-body">
@@ -1505,6 +1704,10 @@ function attachDeviceFiles(fileList) {
 
 function render() {
   const prevScrollTop = document.getElementById('chat-scroll')?.scrollTop ?? null;
+  const composerEl = document.getElementById('composer-input');
+  const hadComposerFocus = document.activeElement === composerEl;
+  const selStart = composerEl?.selectionStart ?? null;
+  const selEnd = composerEl?.selectionEnd ?? null;
 
   if (!state.token) {
     appEl.innerHTML = renderPairingView();
@@ -1531,6 +1734,15 @@ function render() {
       if (scroller) scroller.scrollTop = prevScrollTop;
     }
     bindChatEvents();
+    if (hadComposerFocus) {
+      const nextComposer = document.getElementById('composer-input');
+      if (nextComposer) {
+        nextComposer.focus({ preventScroll: true });
+        if (selStart !== null && selEnd !== null) {
+          nextComposer.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
   } else {
     appEl.innerHTML = renderConversationListView();
     bindListEvents();
@@ -1646,6 +1858,31 @@ function bindChatEvents() {
     btn.addEventListener('click', () => {
       state.pendingContext.splice(Number(btn.getAttribute('data-rm-ctx')), 1);
       render();
+    });
+  });
+
+  appEl.querySelectorAll('[data-queue-delete]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void deleteQueuedMessage(Number(btn.getAttribute('data-queue-delete')));
+    });
+  });
+
+  appEl.querySelectorAll('[data-queue-edit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-queue-edit'));
+      const item = (state.trajectory?.queuedMessages || []).find((q) => q.stepIndex === idx);
+      if (item?.text) {
+        state.draftText = item.text;
+      }
+      void deleteQueuedMessage(idx);
+    });
+  });
+
+  appEl.querySelectorAll('[data-queue-send-now]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-queue-send-now'));
+      const item = (state.trajectory?.queuedMessages || []).find((q) => q.stepIndex === idx);
+      void sendQueuedMessageNow(idx, item?.text);
     });
   });
 
