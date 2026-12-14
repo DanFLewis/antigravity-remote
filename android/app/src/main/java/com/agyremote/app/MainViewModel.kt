@@ -65,6 +65,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _selectedModelId = MutableStateFlow<String?>(null)
     val selectedModelId: StateFlow<String?> = _selectedModelId.asStateFlow()
+    private val lastObservedServerModels = mutableMapOf<String, String?>()
 
     private val _contextCatalog = MutableStateFlow<ContextCatalog?>(null)
     val contextCatalog: StateFlow<ContextCatalog?> = _contextCatalog.asStateFlow()
@@ -90,6 +91,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _pairing.value?.let { saved ->
             bridge.configure(saved)
             checkForAppUpdate(syncFromGitHub = false, silent = true)
+        }
+
+        viewModelScope.launch {
+            bridge.trajectories.collect { trajMap ->
+                val activeId = _selectedConversationId.value
+                trajMap.forEach { (cid, traj) ->
+                    val prevModel = lastObservedServerModels[cid]
+                    val nextModel = traj.activeModel
+                    if (cid == activeId && prevModel != null && nextModel != null && nextModel != prevModel) {
+                        // Desktop switched model mid-conversation -> follow Desktop live
+                        _selectedModelId.value = null
+                    }
+                    lastObservedServerModels[cid] = nextModel
+                }
+            }
         }
 
         viewModelScope.launch {
@@ -215,6 +231,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectConversation(id: String?) {
         _actionError.value = null
+        _selectedModelId.value = null
         _selectedConversationId.value = id
         bridge.watchConversation(id)
         if (id != null) {
@@ -380,8 +397,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: guessCodeMime(ext)
             ?: "application/octet-stream"
 
+        val rawActiveModel = trajectories.value[_selectedConversationId.value]?.activeModel
+        val rawActiveLabel = trajectories.value[_selectedConversationId.value]?.activeModelLabel
         val activeModelId = _selectedModelId.value
-            ?: trajectories.value[_selectedConversationId.value]?.activeModel
+            ?: resolveCatalogModelId(rawActiveModel, rawActiveLabel)
             ?: defaultModel.value
         val activeModelObj = models.value.firstOrNull { it.id == activeModelId } ?: models.value.firstOrNull()
         val allowedMimes = (activeModelObj?.supportedMimeTypes ?: _contextCatalog.value?.supportedMimeTypes)
@@ -441,6 +460,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         else -> null
     }
 
+    private fun resolveCatalogModelId(modelId: String?, label: String?): String? {
+        val catalog = models.value
+        if (modelId != null && catalog.any { it.id == modelId }) return modelId
+        if (!label.isNullOrBlank()) {
+            val match = catalog.firstOrNull { it.label.equals(label.trim(), ignoreCase = true) }
+            if (match != null) return match.id
+        }
+        return modelId
+    }
+
     fun sendMessage(conversationId: String, text: String) {
         val trimmed = text.trim()
         val drafts = _draftAttachments.value
@@ -448,8 +477,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val mediaList = drafts.mapNotNull { it.media }
         val contextList = drafts.mapNotNull { it.context }
+        val traj = trajectories.value[conversationId]
         val modelToSend = _selectedModelId.value
-        val curStatus = trajectories.value[conversationId]?.status
+            ?: resolveCatalogModelId(traj?.activeModel, traj?.activeModelLabel)
+            ?: defaultModel.value
+        val curStatus = traj?.status
         val strategy = if (curStatus == "running" || curStatus == "waiting_for_approval") "when_idle" else null
         val execModel = orchestratorSettings.value?.settings?.orchestratorExecutorModel
 
@@ -476,6 +508,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendQueuedMessageNow(conversationId: String, stepIndex: Int, text: String? = null) {
+        val traj = trajectories.value[conversationId]
+        val modelToSend = _selectedModelId.value
+            ?: resolveCatalogModelId(traj?.activeModel, traj?.activeModelLabel)
+            ?: defaultModel.value
         viewModelScope.launch {
             _isSending.value = true
             _actionError.value = null
@@ -484,7 +520,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     id = conversationId,
                     stepIndex = stepIndex,
                     text = text,
-                    model = _selectedModelId.value
+                    model = modelToSend
                 )
             }.onFailure { _actionError.value = it.message }
             _isSending.value = false

@@ -533,16 +533,19 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/models') {
       const rawModels = await rpc.getCascadeModelConfigData();
       const { models } = extractModelCatalog(rawModels);
-      let defaultModel: string | undefined;
-      try {
-        const userStatus = await rpc.getUserStatus();
-        const us = (userStatus.userStatus ?? {}) as Record<string, unknown>;
-        const cfgData = (us.cascadeModelConfigData ?? {}) as Record<string, unknown>;
-        const def = (cfgData.defaultOverrideModelConfig ?? {}) as Record<string, unknown>;
-        const moa = (def.modelOrAlias ?? {}) as Record<string, unknown>;
-        if (typeof moa.model === 'string') defaultModel = moa.model;
-      } catch {
-        // Optional default model hint
+      state.setModelCatalog(models);
+      let defaultModel = await state.getPreferredDesktopModel(models).catch(() => undefined);
+      if (!defaultModel) {
+        try {
+          const userStatus = await rpc.getUserStatus();
+          const us = (userStatus.userStatus ?? {}) as Record<string, unknown>;
+          const cfgData = (us.cascadeModelConfigData ?? {}) as Record<string, unknown>;
+          const def = (cfgData.defaultOverrideModelConfig ?? {}) as Record<string, unknown>;
+          const moa = (def.modelOrAlias ?? {}) as Record<string, unknown>;
+          if (typeof moa.model === 'string') defaultModel = moa.model;
+        } catch {
+          // Optional default model hint
+        }
       }
       sendJson(res, 200, { models, defaultModel });
       return;

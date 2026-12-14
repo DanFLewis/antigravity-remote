@@ -195,9 +195,12 @@ fun ChatScreen(
         }
     }
 
-    val activeModelObj = remember(models, selectedModelId, trajectory?.activeModel, defaultModelId) {
+    val activeModelObj = remember(models, selectedModelId, trajectory?.activeModel, trajectory?.activeModelLabel, defaultModelId) {
         val targetId = selectedModelId ?: trajectory?.activeModel ?: defaultModelId
         models.firstOrNull { it.id == targetId }
+            ?: trajectory?.activeModelLabel?.let { label ->
+                models.firstOrNull { it.label.equals(label.trim(), ignoreCase = true) }
+            }
     }
     val modelDisplayLabel = activeModelObj?.label
         ?: trajectory?.activeModelLabel
@@ -633,7 +636,7 @@ fun ChatScreen(
     if (showModelSheet) {
         ModelPickerSheet(
             models = models,
-            selectedModelId = selectedModelId ?: trajectory?.activeModel ?: defaultModelId,
+            selectedModelId = activeModelObj?.id ?: selectedModelId ?: trajectory?.activeModel ?: defaultModelId,
             orchestratorSettings = orchestratorSettings,
             onUpdateOrchestratorSettings = onUpdateOrchestratorSettings,
             onSelect = { modelId ->

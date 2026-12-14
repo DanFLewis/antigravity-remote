@@ -33,6 +33,7 @@ const state = {
   activeChatId: null,
   trajectory: null,
   models: [],
+  defaultModel: null,
   selectedModel: null,
   permissions: null,
   usageSummary: null,
@@ -284,6 +285,11 @@ function handleBridgeEvent(ev) {
     case 'trajectory_updated':
       if (ev.conversationId && ev.conversationId === state.activeChatId && ev.trajectory) {
         const shouldScroll = isNearBottom();
+        const prevServerModel = state.trajectory?.activeModel;
+        const nextServerModel = ev.trajectory.activeModel;
+        if (nextServerModel && nextServerModel !== prevServerModel) {
+          state.selectedModel = null;
+        }
         state.trajectory = ev.trajectory;
         render();
         if (shouldScroll) scrollChatToBottom();
@@ -326,9 +332,7 @@ async function bootstrapData() {
     if (permData.status === 'fulfilled') state.permissions = permData.value;
     if (modelData.status === 'fulfilled' && Array.isArray(modelData.value.models)) {
       state.models = modelData.value.models;
-      if (!state.selectedModel && modelData.value.defaultModel) {
-        state.selectedModel = modelData.value.defaultModel;
-      }
+      state.defaultModel = modelData.value.defaultModel || null;
     }
     if (usageData.status === 'fulfilled') state.usageSummary = usageData.value;
     if (orchData.status === 'fulfilled') state.orchestratorState = orchData.value;
@@ -373,6 +377,7 @@ async function refreshUsageOnly() {
 async function openChat(id) {
   state.activeChatId = id;
   state.trajectory = null;
+  state.selectedModel = null;
   state.openGroups.clear();
   state.expandedSteps.clear();
   state.approvalResponse = '';
@@ -390,8 +395,8 @@ async function refreshActiveChat(scrollBottom = false) {
     const data = await apiFetch(`/api/conversations/${encodeURIComponent(state.activeChatId)}`);
     if (data.trajectory) {
       state.trajectory = data.trajectory;
-      if (!state.selectedModel && data.trajectory.activeModel) {
-        state.selectedModel = data.trajectory.activeModel;
+      if (data.trajectory.activeModel) {
+        // Mirror desktop's active model unless user explicitly picked an override for this chat
       }
       render();
       if (scrollBottom) {
@@ -429,7 +434,7 @@ async function sendMessage() {
     const isBusy = status === 'running' || status === 'waiting_for_approval';
     const payload = {
       text,
-      model: state.selectedModel || undefined,
+      model: effectiveModelId() || undefined,
       deliveryStrategy: isBusy ? 'when_idle' : undefined,
       orchestratorExecutorModel: state.orchestratorState?.settings?.orchestratorExecutorModel || undefined,
       media: state.pendingMedia.length > 0 ? state.pendingMedia : undefined,
@@ -485,7 +490,7 @@ async function sendQueuedMessageNow(stepIndex, text) {
         body: JSON.stringify({
           stepIndex,
           text,
-          model: state.selectedModel || undefined,
+          model: effectiveModelId() || undefined,
         }),
       }
     );
@@ -770,11 +775,39 @@ function renderUsageStripHtml() {
   `;
 }
 
-function currentModelLabel() {
-  if (state.selectedModel) {
-    const found = state.models.find((m) => m.id === state.selectedModel);
-    if (found) return found.label;
+function resolveCatalogModel(modelId, modelLabel) {
+  if (!Array.isArray(state.models) || state.models.length === 0) return null;
+  if (modelId) {
+    const byId = state.models.find((m) => m.id === modelId);
+    if (byId) return byId;
   }
+  if (modelLabel) {
+    const target = String(modelLabel).trim().toLowerCase();
+    const byLabel = state.models.find((m) => String(m.label || '').trim().toLowerCase() === target);
+    if (byLabel) return byLabel;
+  }
+  return null;
+}
+
+function effectiveModelId() {
+  if (state.selectedModel) {
+    return resolveCatalogModel(state.selectedModel, null)?.id || state.selectedModel;
+  }
+  if (state.trajectory?.activeModel || state.trajectory?.activeModelLabel) {
+    return (
+      resolveCatalogModel(state.trajectory.activeModel, state.trajectory.activeModelLabel)?.id ||
+      state.trajectory.activeModel ||
+      state.defaultModel ||
+      null
+    );
+  }
+  return state.defaultModel || null;
+}
+
+function currentModelLabel() {
+  const activeId = effectiveModelId();
+  const resolved = resolveCatalogModel(activeId, state.trajectory?.activeModelLabel);
+  if (resolved) return resolved.label;
   if (state.trajectory?.activeModelLabel) return state.trajectory.activeModelLabel;
   return 'Default model';
 }
@@ -1253,8 +1286,9 @@ function renderModal() {
           ? `${Math.round(m.remainingFraction * 100)}% quota`
           : '';
       const sub = [m.tagTitle, quota].filter(Boolean).join(' • ');
+      const selectedId = effectiveModelId();
       return `
-        <button type="button" class="sheet-row ${m.id === state.selectedModel ? 'selected' : ''}" data-select-model="${escapeHtml(m.id)}">
+        <button type="button" class="sheet-row ${m.id === selectedId ? 'selected' : ''}" data-select-model="${escapeHtml(m.id)}">
           <div class="sheet-row-main">
             <div class="sheet-row-title">${escapeHtml(m.label)}</div>
             ${sub ? `<div class="sheet-row-sub">${escapeHtml(sub)}</div>` : ''}
@@ -1796,6 +1830,7 @@ function bindChatEvents() {
   document.getElementById('btn-back')?.addEventListener('click', () => {
     state.activeChatId = null;
     state.trajectory = null;
+    state.selectedModel = null;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'unwatch' }));
     }
