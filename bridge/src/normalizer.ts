@@ -32,6 +32,56 @@ export function resolveCatalogModel(
   return { id: modelId, label: modelLabel };
 }
 
+export function resolveOrchestratorCatalogModel(
+  catalog: ModelOption[],
+  plannerHintModel?: string,
+  plannerHintLabel?: string,
+  fallbackAgentModel?: string
+): { id?: string; label?: string } {
+  const hint = `${plannerHintModel ?? ''} ${plannerHintLabel ?? ''}`.toLowerCase();
+  const findByLabelPart = (part: string): ModelOption | undefined =>
+    catalog.find((m) => /orchestrator/i.test(m.label) && m.label.toLowerCase().includes(part));
+
+  if (catalog.length > 0) {
+    if (
+      hint.includes('carbon') ||
+      plannerHintModel === 'MODEL_PLACEHOLDER_M667' ||
+      plannerHintModel === 'MODEL_PLACEHOLDER_M427' ||
+      plannerHintModel === 'MODEL_PLACEHOLDER_M437' ||
+      plannerHintModel === 'MODEL_PLACEHOLDER_M438'
+    ) {
+      const m = findByLabelPart('carbon');
+      if (m) return { id: m.id, label: m.label };
+    }
+    if (hint.includes('argon') || plannerHintModel === 'MODEL_PLACEHOLDER_M681') {
+      const m = findByLabelPart('argon');
+      if (m) return { id: m.id, label: m.label };
+    }
+    if (
+      hint.includes('neon') ||
+      plannerHintModel === 'MODEL_PLACEHOLDER_M537' ||
+      plannerHintModel === 'MODEL_PLACEHOLDER_M532' ||
+      plannerHintModel === 'MODEL_PLACEHOLDER_M533' ||
+      plannerHintModel === 'MODEL_PLACEHOLDER_M534' ||
+      plannerHintModel === 'MODEL_PLACEHOLDER_M535'
+    ) {
+      const m = findByLabelPart('neon');
+      if (m) return { id: m.id, label: m.label };
+    }
+    if (fallbackAgentModel) {
+      const m = catalog.find((item) => item.id === fallbackAgentModel && /orchestrator/i.test(item.label));
+      if (m) return { id: m.id, label: m.label };
+    }
+    const neonOrAny = findByLabelPart('neon') ?? catalog.find((m) => /orchestrator/i.test(m.label));
+    if (neonOrAny) return { id: neonOrAny.id, label: neonOrAny.label };
+  }
+
+  return {
+    id: fallbackAgentModel ?? 'MODEL_PLACEHOLDER_M537',
+    label: 'Orchestrator (Neon)',
+  };
+}
+
 type AnyRecord = Record<string, unknown>;
 
 function asRecord(val: unknown): AnyRecord | null {
@@ -504,6 +554,7 @@ export function normalizeTrajectoryList(raw: Record<string, unknown>): Conversat
       const annotations = asRecord(rec.annotations);
       const archived = Boolean(annotations?.archived ?? rec.archived);
       const pinned = Boolean(annotations?.pinned ?? rec.pinned);
+      const planExecute = annotations?.planExecute === true ? true : undefined;
 
       const statusStr = String(rec.status ?? '');
       const hasPendingApproval =
@@ -534,6 +585,7 @@ export function normalizeTrajectoryList(raw: Record<string, unknown>): Conversat
         hasPendingApproval,
         archived,
         pinned,
+        planExecute,
         lastMessagePreview: asString(rec.lastMessagePreview),
       });
     }
@@ -633,6 +685,9 @@ export function normalizeTrajectory(
 
   let userRequestedModel: string | undefined;
   let lastUserStepIndex = -1;
+  let hasPlanExecuteConfig = false;
+  let plannerHintModel: string | undefined;
+  let executorModelCandidate: string | undefined;
   for (let i = rawSteps.length - 1; i >= 0; i--) {
     const s = asRecord(rawSteps[i]);
     if (!s || String(s.type ?? '').toUpperCase() !== 'CORTEX_STEP_TYPE_USER_INPUT') continue;
@@ -640,18 +695,46 @@ export function normalizeTrajectory(
     const plannerCfg = asRecord(asRecord(userInput?.lastUserConfig)?.plannerConfig);
     const reqModelObj = asRecord(plannerCfg?.requestedModel);
     const planModelObj = asRecord(plannerCfg?.planModel);
+    const execCfg = asRecord(plannerCfg?.planExecuteConfig);
+    const execModel = asString(execCfg?.executionModel);
+    if (execModel && !executorModelCandidate) {
+      executorModelCandidate = execModel;
+      hasPlanExecuteConfig = true;
+    }
     const candidate =
       asString(reqModelObj?.model) ??
       asString(plannerCfg?.requestedModel) ??
       asString(planModelObj?.model) ??
       asString(plannerCfg?.planModel);
     if (candidate) {
-      userRequestedModel = candidate;
-      lastUserStepIndex = i;
+      if (!userRequestedModel) {
+        userRequestedModel = candidate;
+        lastUserStepIndex = i;
+      }
+      if (!plannerHintModel && candidate !== execModel) {
+        plannerHintModel = candidate;
+      }
+    }
+    if (userRequestedModel && plannerHintModel && hasPlanExecuteConfig) {
       break;
     }
   }
 
+  // If plannerHintModel fell back to Hydrogen executor or wasn't found in USER_INPUT, check earlier generatorMetadata for non-executor planner model
+  if (!plannerHintModel || plannerHintModel === executorModelCandidate) {
+    for (let i = genMeta.length - 1; i >= 0; i--) {
+      const chatModel = asRecord(asRecord(genMeta[i])?.chatModel);
+      if (!chatModel) continue;
+      const mId = asString(chatModel.model) ?? asString(asRecord(chatModel.customMetadata)?.model_enum);
+      const mLabel = asString(chatModel.modelDisplayName) ?? '';
+      if (mId && mId !== executorModelCandidate && !/hydrogen/i.test(mLabel)) {
+        plannerHintModel = mId;
+        break;
+      }
+    }
+  }
+
+  const planExecute = Boolean(fallbackSummary?.planExecute) || hasPlanExecuteConfig;
   const activeModel =
     lastUserStepIndex > lastGenStepIndex && userRequestedModel
       ? userRequestedModel
@@ -672,6 +755,8 @@ export function normalizeTrajectory(
     workspace: fallbackSummary?.workspace,
     activeModel,
     activeModelLabel,
+    ...(planExecute ? { planExecute: true } : {}),
+    ...(plannerHintModel ? { plannerHintModel } : {}),
     status,
     updatedAt:
       asString(trajectory.lastModifiedTime) ??

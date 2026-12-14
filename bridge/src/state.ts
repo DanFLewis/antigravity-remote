@@ -2,7 +2,13 @@ import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { ConnectRpcClient, isNotFoundError } from './connectrpc.js';
-import { normalizeTrajectory, normalizeTrajectoryList, resolveCatalogModel } from './normalizer.js';
+import { readLastSelectedAgentModel } from './discovery.js';
+import {
+  normalizeTrajectory,
+  normalizeTrajectoryList,
+  resolveCatalogModel,
+  resolveOrchestratorCatalogModel,
+} from './normalizer.js';
 import type {
   BridgeEvent,
   BridgeStatus,
@@ -80,6 +86,23 @@ export class BridgeStateManager extends EventEmitter {
   }
 
   private resolveTrajectoryModel(trajectory: NormalizedTrajectory): NormalizedTrajectory {
+    if (trajectory.planExecute) {
+      const resolvedOrch = resolveOrchestratorCatalogModel(
+        this.catalogModels,
+        trajectory.plannerHintModel ?? trajectory.activeModel,
+        trajectory.activeModelLabel,
+        readLastSelectedAgentModel()
+      );
+      if (resolvedOrch.id === trajectory.activeModel && resolvedOrch.label === trajectory.activeModelLabel) {
+        return trajectory;
+      }
+      return {
+        ...trajectory,
+        activeModel: resolvedOrch.id,
+        activeModelLabel: resolvedOrch.label,
+      };
+    }
+
     if (this.catalogModels.length === 0) return trajectory;
     const resolved = resolveCatalogModel(
       this.catalogModels,
@@ -111,21 +134,38 @@ export class BridgeStateManager extends EventEmitter {
         (a, b) =>
           (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0)
       );
+    const interactiveRecent = recent.filter((c) => !/^you are (?:an?|the) /i.test(c.title));
+    const orderedCandidates = interactiveRecent.length > 0 ? interactiveRecent : recent;
 
     let fetchedCount = 0;
-    for (const conv of recent.slice(0, 5)) {
+    for (const conv of orderedCandidates.slice(0, 5)) {
       let traj = this.trajectories.get(conv.id);
       if (!traj && fetchedCount < 2) {
         fetchedCount++;
         traj = await this.refreshTrajectory(conv.id).catch(() => undefined);
       }
       if (!traj) continue;
+      if (traj.planExecute) {
+        const resolvedOrch = resolveOrchestratorCatalogModel(
+          activeCatalog,
+          traj.plannerHintModel ?? traj.activeModel,
+          traj.activeModelLabel,
+          readLastSelectedAgentModel()
+        );
+        if (resolvedOrch.id && (activeCatalog.length === 0 || activeCatalog.some((m) => m.id === resolvedOrch.id))) {
+          return resolvedOrch.id;
+        }
+      }
       const resolved = resolveCatalogModel(activeCatalog, traj.activeModel, traj.activeModelLabel);
       if (resolved.id) {
         if (activeCatalog.length === 0 || activeCatalog.some((m) => m.id === resolved.id)) {
           return resolved.id;
         }
       }
+    }
+    const localAgentModel = readLastSelectedAgentModel();
+    if (localAgentModel && (activeCatalog.length === 0 || activeCatalog.some((m) => m.id === localAgentModel))) {
+      return localAgentModel;
     }
     return undefined;
   }

@@ -57,6 +57,7 @@ export interface ConversationSummary {
   hasPendingApproval: boolean;
   archived?: boolean;
   pinned?: boolean;
+  planExecute?: boolean;
   lastMessagePreview?: string;
 }
 
@@ -67,6 +68,8 @@ export interface NormalizedTrajectory {
   workspace?: string;
   activeModel?: string;
   activeModelLabel?: string;
+  planExecute?: boolean;
+  plannerHintModel?: string;
   status: ConversationStatus;
   updatedAt?: string;
   steps: NormalizedStep[];
