@@ -58,6 +58,7 @@ All `/api/*` and `/ws` endpoints require `Authorization: Bearer <token>` (or `?t
 - `POST /api/update/sync` — Pull the latest signed GitHub Release APK into `bridge/updates/` via direct HTTPS (with `gh` CLI fallback)
 - `GET /api/update/apk` — Stream staged `antigravity-remote.apk` with `Content-Length` and `X-APK-SHA256`
 - `GET /api/models` — List available Antigravity models & remaining quota metadata
+- `GET /api/usage` — Return live 5h/weekly quota buckets, plan credits, and per-model remaining quota
 - `GET /api/permissions` / `POST /api/permissions` — Read/update desktop agent permission preset mode
 - `GET /api/context` — Enumerate attachable workspace files, skills, rules, workflows, and conversations
 - `GET /api/conversations` — List all Antigravity GUI conversations (hides archived & internal subagent chats by default)

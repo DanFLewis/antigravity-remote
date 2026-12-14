@@ -22,6 +22,7 @@ import com.agyremote.app.model.NormalizedTrajectory
 import com.agyremote.app.model.PairingPayload
 import com.agyremote.app.model.PermissionSettingsState
 import com.agyremote.app.model.UpdateInfo
+import com.agyremote.app.model.UsageSummary
 import com.agyremote.app.notifications.AgentNotifier
 import com.agyremote.app.updater.AppUpdater
 import com.agyremote.app.updater.InstallLaunchResult
@@ -81,6 +82,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val models: StateFlow<List<ModelOption>> = bridge.models
     val defaultModel: StateFlow<String?> = bridge.defaultModel
     val permissionSettings: StateFlow<PermissionSettingsState?> = bridge.permissionSettings
+    val usageSummary: StateFlow<UsageSummary?> = bridge.usageSummary
 
     init {
         _pairing.value?.let { saved ->
@@ -261,6 +263,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectModel(modelId: String?) {
         _selectedModelId.value = modelId
+    }
+
+    fun refreshUsage() {
+        viewModelScope.launch {
+            runCatching { bridge.fetchUsage() }
+                .onFailure { _actionError.value = it.message }
+        }
     }
 
     fun updatePermissionPreset(preset: String) {

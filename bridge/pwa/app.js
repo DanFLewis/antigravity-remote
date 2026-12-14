@@ -15,6 +15,7 @@ const ICONS = {
   logout: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`,
   chevron: `<svg class="trace-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`,
   spark: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8z"/></svg>`,
+  usage: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/></svg>`,
   close: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>`,
 };
 
@@ -33,6 +34,7 @@ const state = {
   models: [],
   selectedModel: null,
   permissions: null,
+  usageSummary: null,
   pushSupported: 'serviceWorker' in navigator && 'PushManager' in window && window.isSecureContext,
   pushSubscribed: false,
   pushEndpoint: null,
@@ -303,11 +305,12 @@ async function bootstrapData() {
   if (!state.token) return;
   connectWebSocket();
   try {
-    const [statusData, convData, permData, modelData] = await Promise.allSettled([
+    const [statusData, convData, permData, modelData, usageData] = await Promise.allSettled([
       apiFetch('/api/status'),
       apiFetch(`/api/conversations?includeArchived=${state.includeArchived ? 'true' : 'false'}`),
       apiFetch('/api/permissions'),
       apiFetch('/api/models'),
+      apiFetch('/api/usage'),
     ]);
 
     if (statusData.status === 'fulfilled') state.status = statusData.value;
@@ -322,6 +325,7 @@ async function bootstrapData() {
         state.selectedModel = modelData.value.defaultModel;
       }
     }
+    if (usageData.status === 'fulfilled') state.usageSummary = usageData.value;
 
     if (state.activeChatId) {
       await refreshActiveChat(true);
@@ -334,15 +338,29 @@ async function bootstrapData() {
 
 async function refreshConversations() {
   try {
-    const data = await apiFetch(
-      `/api/conversations?includeArchived=${state.includeArchived ? 'true' : 'false'}`
-    );
-    if (Array.isArray(data.conversations)) {
-      state.conversations = data.conversations;
+    const [data, usage] = await Promise.allSettled([
+      apiFetch(`/api/conversations?includeArchived=${state.includeArchived ? 'true' : 'false'}`),
+      apiFetch('/api/usage'),
+    ]);
+    if (data.status === 'fulfilled' && Array.isArray(data.value.conversations)) {
+      state.conversations = data.value.conversations;
+    }
+    if (usage.status === 'fulfilled') {
+      state.usageSummary = usage.value;
     }
     render();
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Refresh failed');
+  }
+}
+
+async function refreshUsageOnly() {
+  try {
+    state.usageSummary = await apiFetch('/api/usage');
+    render();
+    showToast('Usage refreshed');
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to load usage');
   }
 }
 
@@ -626,6 +644,62 @@ function currentPresetLabel() {
   return found?.label || 'Default';
 }
 
+function quotaTintClass(fraction) {
+  if (fraction <= 0.15) return 'low';
+  if (fraction <= 0.4) return 'warn';
+  return 'ok';
+}
+
+function formatResetCountdown(resetTime) {
+  if (!resetTime) return '';
+  const ts = Date.parse(resetTime);
+  if (!Number.isFinite(ts)) return '';
+  const diffMin = Math.floor((ts - Date.now()) / 60000);
+  if (diffMin <= 0) return 'Resetting soon';
+  const days = Math.floor(diffMin / (60 * 24));
+  const hours = Math.floor((diffMin % (60 * 24)) / 60);
+  const mins = diffMin % 60;
+  if (days > 0) return `Resets in ${days}d ${hours}h`;
+  if (hours > 0) return `Resets in ${hours}h ${mins}m`;
+  return `Resets in ${mins}m`;
+}
+
+function compactGroupName(name) {
+  if (/gemini/i.test(name)) return 'Gemini';
+  if (/claude/i.test(name)) return 'Claude/GPT';
+  return String(name || '').split(' ')[0] || 'Quota';
+}
+
+function renderUsageStripHtml() {
+  const u = state.usageSummary;
+  if (!u || ((!u.groups || u.groups.length === 0) && (!u.models || u.models.length === 0))) {
+    return '';
+  }
+
+  const lines = (u.groups || []).slice(0, 2).map((g, idx) => {
+    const bucketHtml = (g.buckets || [])
+      .map((b) => {
+        const pct = Math.round((b.remainingFraction ?? 0) * 100);
+        const win = b.window === '5h' ? '5h' : b.window === 'weekly' ? '7d' : b.window;
+        return `<span class="usage-pct ${quotaTintClass(b.remainingFraction)}">${escapeHtml(win)} ${pct}%</span>`;
+      })
+      .join('');
+    const planBadge =
+      idx === 0 && u.planName ? `<span class="badge usage-plan">${escapeHtml(u.planName)}</span>` : '';
+    return `<div class="usage-line">${planBadge}<span class="usage-group-label">${escapeHtml(compactGroupName(g.displayName))}</span>${bucketHtml}</div>`;
+  });
+
+  return `
+    <div style="padding: 10px 12px 0;">
+      <button type="button" class="usage-strip" data-open-modal="usage" title="View Models & Usage">
+        <span class="usage-icon">${ICONS.usage}</span>
+        <div class="usage-lines">${lines.join('')}</div>
+        ${ICONS.chevron}
+      </button>
+    </div>
+  `;
+}
+
 function currentModelLabel() {
   if (state.selectedModel) {
     const found = state.models.find((m) => m.id === state.selectedModel);
@@ -805,6 +879,7 @@ function renderConversationListView() {
     }
 
     <div class="scroll-body">
+      ${renderUsageStripHtml()}
       <div class="list-toolbar">
         <span style="font-size:12.5px; color:var(--text-muted); font-weight:500;">
           Conversations (${state.conversations.length})
@@ -1108,6 +1183,109 @@ function renderModal() {
         state.modal = null;
         render();
       });
+    });
+    bindModalBackdropClose();
+    return;
+  }
+
+  if (state.modal === 'usage') {
+    const u = state.usageSummary;
+    const groupsHtml = (u?.groups || [])
+      .map((g) => {
+        const bucketsHtml = (g.buckets || [])
+          .map((b) => {
+            const frac = Math.max(0, Math.min(1, Number(b.remainingFraction ?? 0)));
+            const pct = Math.round(frac * 100);
+            const tint = quotaTintClass(frac);
+            const resetNote = formatResetCountdown(b.resetTime) || b.description || '';
+            return `
+              <div class="usage-bucket">
+                <div class="usage-bucket-head">
+                  <span>${escapeHtml(b.displayName)}</span>
+                  <span class="usage-pct ${tint}">${pct}%</span>
+                </div>
+                <div class="usage-bar-track">
+                  <div class="usage-bar-fill ${tint}" style="width:${pct}%"></div>
+                </div>
+                ${resetNote ? `<div class="usage-reset">${escapeHtml(resetNote)}</div>` : ''}
+              </div>
+            `;
+          })
+          .join('');
+        return `
+          <div class="card" style="padding:12px;">
+            <div style="font-weight:600; font-size:14px;">${escapeHtml(g.displayName)}</div>
+            ${g.description ? `<div style="font-size:12px; color:var(--text-muted); margin-top:2px;">${escapeHtml(g.description)}</div>` : ''}
+            <div style="margin-top:10px; display:flex; flex-direction:column; gap:10px;">${bucketsHtml}</div>
+          </div>
+        `;
+      })
+      .join('');
+
+    const c = u?.credits;
+    const creditsHtml =
+      c && (c.availablePromptCredits !== undefined || c.availableFlowCredits !== undefined)
+        ? `
+          <div class="card" style="padding:12px;">
+            <div style="font-weight:600; font-size:14px; margin-bottom:6px;">Plan Credits</div>
+            ${
+              c.availablePromptCredits !== undefined
+                ? `<div style="font-size:12.5px; color:var(--text-muted);">Prompt credits: ${c.availablePromptCredits}${c.monthlyPromptCredits !== undefined ? ` / ${c.monthlyPromptCredits} monthly` : ''}</div>`
+                : ''
+            }
+            ${
+              c.availableFlowCredits !== undefined
+                ? `<div style="font-size:12.5px; color:var(--text-muted); margin-top:2px;">Flow credits: ${c.availableFlowCredits}${c.monthlyFlowCredits !== undefined ? ` / ${c.monthlyFlowCredits} monthly` : ''}</div>`
+                : ''
+            }
+          </div>
+        `
+        : '';
+
+    const modelsHtml =
+      u?.models && u.models.length > 0
+        ? `
+          <div class="card" style="padding:12px;">
+            <div style="font-weight:600; font-size:14px; margin-bottom:8px;">Per-Model Remaining</div>
+            <div style="display:flex; flex-direction:column; gap:6px;">
+              ${u.models
+                .map((m) => {
+                  const pct = Math.round((m.remainingFraction ?? 0) * 100);
+                  const tint = quotaTintClass(m.remainingFraction ?? 1);
+                  return `<div style="display:flex; justify-content:space-between; gap:8px; font-size:13px;">
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(m.label)}</span>
+                    <span class="usage-pct ${tint}">${pct}%</span>
+                  </div>`;
+                })
+                .join('')}
+            </div>
+          </div>
+        `
+        : '';
+
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-close-modal="1">
+        <div class="sheet" onclick="event.stopPropagation()">
+          <div class="sheet-header">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span class="sheet-title">Models & Usage</span>
+              ${u?.planName ? `<span class="badge usage-plan">${escapeHtml(u.planName)} Plan</span>` : ''}
+            </div>
+            <div style="display:flex; align-items:center; gap:4px;">
+              <button type="button" class="icon-btn" id="btn-refresh-usage" title="Refresh usage">${ICONS.refresh}</button>
+              <button type="button" class="icon-btn" data-close-modal="1">${ICONS.close}</button>
+            </div>
+          </div>
+          <div class="sheet-body">
+            ${groupsHtml || '<div class="empty-state" style="padding:20px;">No usage data loaded yet.</div>'}
+            ${creditsHtml}
+            ${modelsHtml}
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('btn-refresh-usage')?.addEventListener('click', () => {
+      void refreshUsageOnly();
     });
     bindModalBackdropClose();
     return;

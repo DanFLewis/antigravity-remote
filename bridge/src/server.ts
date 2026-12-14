@@ -20,6 +20,10 @@ import type {
   PairingPayload,
   PermissionPresetOption,
   PermissionSettingsState,
+  QuotaBucket,
+  QuotaGroup,
+  UsageCredits,
+  UsageSummary,
 } from './types.js';
 
 const PERMISSION_PRESETS: PermissionPresetOption[] = [
@@ -190,6 +194,99 @@ function extractModelCatalog(raw: Record<string, unknown>): {
   }
 
   return { models, supportedMimeTypes: Array.from(mimeSet).sort() };
+}
+
+function asOptionalNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function extractUsageSummary(
+  quotaRaw: Record<string, unknown> | null,
+  userStatusRaw: Record<string, unknown> | null,
+  modelsRaw: Record<string, unknown> | null
+): UsageSummary {
+  const quotaContainer =
+    quotaRaw?.response && typeof quotaRaw.response === 'object'
+      ? (quotaRaw.response as Record<string, unknown>)
+      : (quotaRaw ?? {});
+
+  const rawGroups = Array.isArray(quotaContainer.groups)
+    ? (quotaContainer.groups as Array<Record<string, unknown>>)
+    : [];
+
+  const groups: QuotaGroup[] = [];
+  for (const g of rawGroups) {
+    const rawBuckets = Array.isArray(g.buckets)
+      ? (g.buckets as Array<Record<string, unknown>>)
+      : [];
+    const buckets: QuotaBucket[] = [];
+    for (const b of rawBuckets) {
+      const frac = asOptionalNumber(b.remainingFraction);
+      if (frac === undefined) continue;
+      buckets.push({
+        id: typeof b.bucketId === 'string' ? b.bucketId : String(b.displayName ?? 'quota'),
+        displayName:
+          typeof b.displayName === 'string' ? b.displayName : String(b.window ?? 'Limit'),
+        description: typeof b.description === 'string' ? b.description : undefined,
+        window: typeof b.window === 'string' ? b.window : 'quota',
+        remainingFraction: Math.max(0, Math.min(1, frac)),
+        resetTime: typeof b.resetTime === 'string' ? b.resetTime : undefined,
+      });
+    }
+    if (g.displayName && buckets.length > 0) {
+      groups.push({
+        displayName: String(g.displayName),
+        description: typeof g.description === 'string' ? g.description : undefined,
+        buckets,
+      });
+    }
+  }
+
+  const us =
+    userStatusRaw?.userStatus && typeof userStatusRaw.userStatus === 'object'
+      ? (userStatusRaw.userStatus as Record<string, unknown>)
+      : {};
+  const planStatus =
+    us.planStatus && typeof us.planStatus === 'object'
+      ? (us.planStatus as Record<string, unknown>)
+      : {};
+  const planInfo =
+    planStatus.planInfo && typeof planStatus.planInfo === 'object'
+      ? (planStatus.planInfo as Record<string, unknown>)
+      : {};
+
+  const planName = typeof planInfo.planName === 'string' ? planInfo.planName : undefined;
+  const credits: UsageCredits = {
+    planName,
+    availablePromptCredits: asOptionalNumber(planStatus.availablePromptCredits),
+    monthlyPromptCredits: asOptionalNumber(planInfo.monthlyPromptCredits),
+    availableFlowCredits: asOptionalNumber(planStatus.availableFlowCredits),
+    monthlyFlowCredits: asOptionalNumber(planInfo.monthlyFlowCredits),
+  };
+
+  const hasCredits =
+    credits.availablePromptCredits !== undefined ||
+    credits.availableFlowCredits !== undefined ||
+    credits.monthlyPromptCredits !== undefined;
+
+  const modelSource =
+    modelsRaw ??
+    (us.cascadeModelConfigData && typeof us.cascadeModelConfigData === 'object'
+      ? (us.cascadeModelConfigData as Record<string, unknown>)
+      : null);
+  const models = modelSource
+    ? extractModelCatalog(modelSource).models.filter((m) => m.remainingFraction !== undefined)
+    : [];
+
+  return {
+    fetchedAt: new Date().toISOString(),
+    planName,
+    credits: hasCredits ? credits : undefined,
+    groups,
+    models,
+    description:
+      typeof quotaContainer.description === 'string' ? quotaContainer.description : undefined,
+  };
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -446,6 +543,23 @@ const server = http.createServer(async (req, res) => {
         // Optional default model hint
       }
       sendJson(res, 200, { models, defaultModel });
+      return;
+    }
+
+    // GET /api/usage
+    if (req.method === 'GET' && url.pathname === '/api/usage') {
+      const [quotaRes, statusRes, modelsRes] = await Promise.allSettled([
+        rpc.retrieveUserQuotaSummary(),
+        rpc.getUserStatus(),
+        rpc.getCascadeModelConfigData(),
+      ]);
+      const quotaRaw = quotaRes.status === 'fulfilled' ? quotaRes.value : null;
+      const statusRaw = statusRes.status === 'fulfilled' ? statusRes.value : null;
+      const modelsRaw = modelsRes.status === 'fulfilled' ? modelsRes.value : null;
+      if (!quotaRaw && !statusRaw && !modelsRaw) {
+        throw new Error('Failed to fetch usage summary from Language Server.');
+      }
+      sendJson(res, 200, extractUsageSummary(quotaRaw, statusRaw, modelsRaw));
       return;
     }
 

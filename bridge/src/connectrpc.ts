@@ -127,6 +127,10 @@ export class ConnectRpcClient {
     return this.call('GetUserStatus', {});
   }
 
+  retrieveUserQuotaSummary(): Promise<Record<string, unknown>> {
+    return this.call('RetrieveUserQuotaSummary', {});
+  }
+
   getPermissionSettings(): Promise<Record<string, unknown>> {
     return this.call('GetPermissionSettings', {});
   }

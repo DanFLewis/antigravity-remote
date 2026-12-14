@@ -233,3 +233,39 @@ data class UpdateInfo(
     val publishedAt: String = "",
     val syncError: String? = null
 )
+
+@Serializable
+data class QuotaBucket(
+    val id: String = "",
+    val displayName: String = "",
+    val description: String? = null,
+    val window: String = "",
+    val remainingFraction: Double = 1.0,
+    val resetTime: String? = null
+)
+
+@Serializable
+data class QuotaGroup(
+    val displayName: String = "",
+    val description: String? = null,
+    val buckets: List<QuotaBucket> = emptyList()
+)
+
+@Serializable
+data class UsageCredits(
+    val planName: String? = null,
+    val availablePromptCredits: Int? = null,
+    val monthlyPromptCredits: Int? = null,
+    val availableFlowCredits: Int? = null,
+    val monthlyFlowCredits: Int? = null
+)
+
+@Serializable
+data class UsageSummary(
+    val fetchedAt: String = "",
+    val planName: String? = null,
+    val credits: UsageCredits? = null,
+    val groups: List<QuotaGroup> = emptyList(),
+    val models: List<ModelOption> = emptyList(),
+    val description: String? = null
+)
