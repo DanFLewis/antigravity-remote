@@ -19,6 +19,8 @@ import com.agyremote.app.model.PermissionSettingsState
 import com.agyremote.app.model.QueueDeleteRequest
 import com.agyremote.app.model.QueueSendNowRequest
 import com.agyremote.app.model.SendMessageRequest
+import com.agyremote.app.model.SlashCommandOption
+import com.agyremote.app.model.SlashCommandsResponse
 import com.agyremote.app.model.TrajectoryResponse
 import com.agyremote.app.model.UpdateOrchestratorRequest
 import com.agyremote.app.model.UpdatePermissionRequest
@@ -118,6 +120,9 @@ class BridgeClient(private val scope: CoroutineScope) {
 
     private val _orchestratorSettings = MutableStateFlow<OrchestratorSettingsState?>(null)
     val orchestratorSettings: StateFlow<OrchestratorSettingsState?> = _orchestratorSettings.asStateFlow()
+
+    private val _slashCommands = MutableStateFlow<List<SlashCommandOption>>(emptyList())
+    val slashCommands: StateFlow<List<SlashCommandOption>> = _slashCommands.asStateFlow()
 
     fun configure(newPairing: PairingPayload) {
         val changed = pairing != newPairing
@@ -308,6 +313,7 @@ class BridgeClient(private val scope: CoroutineScope) {
         runCatching { fetchPermissions() }
         runCatching { fetchUsage() }
         runCatching { fetchOrchestratorSettings() }
+        runCatching { fetchSlashCommands(activeWatchedId) }
         activeWatchedId?.let { id ->
             runCatching { fetchTrajectory(id) }
         }
@@ -385,6 +391,19 @@ class BridgeClient(private val scope: CoroutineScope) {
         val qs = if (params.isEmpty()) "" else "?${params.joinToString("&")}"
         val body = executeRequest(cfg.url, cfg.token, "GET", "/api/context$qs")
         return json.decodeFromString<ContextCatalog>(body)
+    }
+
+    suspend fun fetchSlashCommands(conversationId: String? = null): List<SlashCommandOption> {
+        val cfg = requirePairing()
+        val qs = if (!conversationId.isNullOrBlank()) {
+            "?conversationId=${URLEncoder.encode(conversationId, "UTF-8")}"
+        } else {
+            ""
+        }
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/slash-commands$qs")
+        return json.decodeFromString<SlashCommandsResponse>(body).commands.also {
+            _slashCommands.value = it
+        }
     }
 
     suspend fun testConnection(candidate: PairingPayload): Result<BridgeStatus> = runCatching {

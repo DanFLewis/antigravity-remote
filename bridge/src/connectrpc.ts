@@ -7,7 +7,100 @@ import type {
   DiscoveredServer,
   MediaAttachment,
   OrchestratorSettings,
+  SlashCommandInfo,
 } from './types.js';
+
+export function buildUserMessageItems(
+  text: string,
+  contextItems: ContextAttachment[] = [],
+  availableSlashCommands?: SlashCommandInfo[]
+): Array<Record<string, unknown>> {
+  const items: Array<Record<string, unknown>> = [];
+
+  for (const ctx of contextItems) {
+    if (ctx.type === 'file' && ctx.uri) {
+      if (typeof ctx.startLine === 'number' && typeof ctx.endLine === 'number') {
+        items.push({
+          item: {
+            fileLineRange: {
+              absoluteUri: ctx.uri,
+              startLine: ctx.startLine,
+              endLine: ctx.endLine,
+            },
+          },
+        });
+      } else {
+        items.push({ item: { file: { absoluteUri: ctx.uri } } });
+      }
+    } else if (ctx.type === 'directory' && ctx.uri) {
+      items.push({ item: { directory: { absoluteUri: ctx.uri } } });
+    } else if (ctx.content || ctx.uri) {
+      items.push({
+        item: {
+          textBlock: {
+            content: ctx.content ?? `Reference: ${ctx.uri ?? ctx.label ?? ''}`,
+            label: ctx.label,
+          },
+        },
+      });
+    }
+  }
+
+  if (text) {
+    const commandMap = new Map<string, SlashCommandInfo>();
+    for (const cmd of availableSlashCommands ?? []) {
+      if (cmd.name) {
+        commandMap.set(cmd.name.toLowerCase(), cmd);
+      }
+    }
+
+    let matchedSlash = false;
+    let pushedTrailingText = false;
+    if (commandMap.size > 0) {
+      const regex = /(^|\s)\/([a-zA-Z0-9_-]+)(?=\s|$)/g;
+      let cursor = 0;
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(text)) !== null) {
+        const leadingWs = match[1] ?? '';
+        const cmdName = match[2] ?? '';
+        const matchedInfo = commandMap.get(cmdName.toLowerCase());
+        if (!matchedInfo) continue;
+
+        const slashStart = match.index + leadingWs.length;
+        if (slashStart > cursor) {
+          items.push({ text: text.slice(cursor, slashStart) });
+        }
+        items.push({
+          item: {
+            slashCommand: {
+              info: matchedInfo,
+            },
+          },
+        });
+        matchedSlash = true;
+        pushedTrailingText = false;
+        cursor = slashStart + 1 + cmdName.length;
+      }
+
+      if (matchedSlash) {
+        if (cursor < text.length) {
+          items.push({ text: text.slice(cursor) });
+          pushedTrailingText = true;
+        }
+        if (!pushedTrailingText) {
+          // Match Antigravity Desktop payload for bare slash commands (e.g. "/compact" + " ")
+          items.push({ text: ' ' });
+        }
+      } else {
+        items.push({ text });
+      }
+    } else {
+      items.push({ text });
+    }
+  }
+
+  return items;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ORCHESTRATOR_CACHE_PATH = path.resolve(__dirname, '..', '.bridge-orchestrator.json');
@@ -299,6 +392,10 @@ export class ConnectRpcClient {
     return this.call('GetAllWorkflows', {});
   }
 
+  getSlashCommands(cascadeId: string): Promise<Record<string, unknown>> {
+    return this.call('GetSlashCommands', { cascadeId });
+  }
+
   sendUserCascadeMessage(
     cascadeId: string,
     text: string,
@@ -308,43 +405,15 @@ export class ConnectRpcClient {
       deliveryStrategy?: 'when_idle' | 'next_invocation';
       media?: MediaAttachment[];
       contextItems?: ContextAttachment[];
+      availableSlashCommands?: SlashCommandInfo[];
       extraConfig?: Record<string, unknown>;
     }
   ): Promise<Record<string, unknown>> {
-    const items: Array<Record<string, unknown>> = [];
-
-    for (const ctx of options?.contextItems ?? []) {
-      if (ctx.type === 'file' && ctx.uri) {
-        if (typeof ctx.startLine === 'number' && typeof ctx.endLine === 'number') {
-          items.push({
-            item: {
-              fileLineRange: {
-                absoluteUri: ctx.uri,
-                startLine: ctx.startLine,
-                endLine: ctx.endLine,
-              },
-            },
-          });
-        } else {
-          items.push({ item: { file: { absoluteUri: ctx.uri } } });
-        }
-      } else if (ctx.type === 'directory' && ctx.uri) {
-        items.push({ item: { directory: { absoluteUri: ctx.uri } } });
-      } else if (ctx.content || ctx.uri) {
-        items.push({
-          item: {
-            textBlock: {
-              content: ctx.content ?? `Reference: ${ctx.uri ?? ctx.label ?? ''}`,
-              label: ctx.label,
-            },
-          },
-        });
-      }
-    }
-
-    if (text) {
-      items.push({ text });
-    }
+    const items = buildUserMessageItems(
+      text,
+      options?.contextItems ?? [],
+      options?.availableSlashCommands
+    );
 
     const payload: Record<string, unknown> = {
       cascadeId,
