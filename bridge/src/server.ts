@@ -871,10 +871,12 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         state.watchConversation(cascadeId);
-        const currentTraj = state.getCachedTrajectory(cascadeId);
-        const isBusy =
-          currentTraj?.status === 'running' || currentTraj?.status === 'waiting_for_approval';
-        const deliveryStrategy = requestedStrategy ?? (isBusy ? 'when_idle' : undefined);
+        let currentStatus = state.getCachedTrajectory(cascadeId)?.status;
+        if (!currentStatus) {
+          const refreshed = await state.refreshTrajectory(cascadeId).catch(() => undefined);
+          currentStatus = refreshed?.status ?? state.getConversations(true).find((c) => c.id === cascadeId)?.status;
+        }
+        const isBusy = currentStatus === 'running' || currentStatus === 'waiting_for_approval';
 
         let orchestratorExecutorModel = explicitExecutor;
         if (!orchestratorExecutorModel) {
@@ -882,10 +884,23 @@ const server = http.createServer(async (req, res) => {
           orchestratorExecutorModel = orchSettings.orchestratorExecutorModel;
         }
 
+        if (requestedStrategy === 'when_idle' || (requestedStrategy !== 'next_invocation' && isBusy)) {
+          const queuedTraj =
+            state.enqueueMessage(cascadeId, {
+              text,
+              model,
+              orchestratorExecutorModel,
+              media,
+              contextItems,
+            }) ?? (await state.refreshTrajectory(cascadeId));
+          sendJson(res, 200, { ok: true, queued: true, seq: state.getStatus().seq, trajectory: queuedTraj });
+          return;
+        }
+
         await rpc.sendUserCascadeMessage(cascadeId, text, {
           model,
           orchestratorExecutorModel,
-          deliveryStrategy,
+          deliveryStrategy: requestedStrategy,
           media,
           contextItems,
         });
@@ -901,7 +916,10 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Valid stepIndex is required.' });
           return;
         }
-        await rpc.deleteQueuedUserInputStep(cascadeId, stepIndex);
+        const removed = state.removeQueuedMessage(cascadeId, stepIndex);
+        if (!removed) {
+          await rpc.deleteQueuedUserInputStep(cascadeId, stepIndex);
+        }
         const trajectory = await state.refreshTrajectory(cascadeId);
         sendJson(res, 200, { ok: true, seq: state.getStatus().seq, trajectory });
         return;
@@ -916,6 +934,22 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 400, { error: 'Valid stepIndex is required.' });
           return;
         }
+
+        const removed = state.removeQueuedMessage(cascadeId, stepIndex);
+        if (removed) {
+          const textOverride = typeof body.text === 'string' ? body.text.trim() : '';
+          await rpc.sendUserCascadeMessage(cascadeId, textOverride || removed.text, {
+            model: model ?? removed.model,
+            orchestratorExecutorModel: removed.orchestratorExecutorModel,
+            deliveryStrategy: 'next_invocation',
+            media: removed.media,
+            contextItems: removed.contextItems,
+          });
+          const trajectory = await state.refreshTrajectory(cascadeId);
+          sendJson(res, 200, { ok: true, seq: state.getStatus().seq, trajectory });
+          return;
+        }
+
         const rawTraj = await rpc.getCascadeTrajectory(cascadeId);
         const trajObj =
           rawTraj.trajectory && typeof rawTraj.trajectory === 'object'

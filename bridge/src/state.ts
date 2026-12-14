@@ -1,14 +1,38 @@
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
+import path from 'node:path';
 import { ConnectRpcClient } from './connectrpc.js';
 import { normalizeTrajectory, normalizeTrajectoryList } from './normalizer.js';
 import type {
   BridgeEvent,
   BridgeStatus,
+  ContextAttachment,
   ConversationStatus,
   ConversationSummary,
+  MediaAttachment,
   NormalizedTrajectory,
+  QueuedMessage,
 } from './types.js';
+
+export interface QueuedMessageInput {
+  text: string;
+  model?: string;
+  orchestratorExecutorModel?: string;
+  media?: MediaAttachment[];
+  contextItems?: ContextAttachment[];
+}
+
+export interface StoredQueuedMessage {
+  stepIndex: number;
+  cascadeId: string;
+  text: string;
+  model?: string;
+  orchestratorExecutorModel?: string;
+  media: MediaAttachment[];
+  contextItems: ContextAttachment[];
+  attachments: string[];
+  createdAt: string;
+}
 
 const MAX_EVENT_BUFFER = 250;
 const BRIDGE_VERSION = '0.1.0';
@@ -23,6 +47,9 @@ export class BridgeStateManager extends EventEmitter {
   private watchedIds = new Set<string>();
   private previousStatuses = new Map<string, ConversationStatus>();
   private previousApprovalKeys = new Map<string, string>();
+  private queuedByConversation = new Map<string, StoredQueuedMessage[]>();
+  private flushingQueue = new Set<string>();
+  private nextQueueSeq = 1;
   private pollTimer: NodeJS.Timeout | null = null;
   private polling = false;
 
@@ -83,7 +110,144 @@ export class BridgeStateManager extends EventEmitter {
   }
 
   getCachedTrajectory(id: string): NormalizedTrajectory | undefined {
-    return this.trajectories.get(id);
+    const cached = this.trajectories.get(id);
+    return cached ? this.mergeQueuedMessages(cached) : undefined;
+  }
+
+  private formatAttachmentLabels(
+    media: MediaAttachment[],
+    contextItems: ContextAttachment[]
+  ): string[] {
+    const labels: string[] = [];
+    for (const m of media) {
+      labels.push(m.displayName || m.mimeType);
+    }
+    for (const c of contextItems) {
+      const label =
+        c.label ||
+        (c.uri ? path.posix.basename(c.uri.replace(/\\/g, '/')) : undefined) ||
+        c.type;
+      if (label) labels.push(label);
+    }
+    return labels;
+  }
+
+  private mergeQueuedMessages(trajectory: NormalizedTrajectory): NormalizedTrajectory {
+    const bridgeQueued = (this.queuedByConversation.get(trajectory.id) ?? []).map(
+      (q): QueuedMessage => ({
+        stepIndex: q.stepIndex,
+        text: q.text,
+        ...(q.attachments.length > 0 ? { attachments: q.attachments } : {}),
+        timestamp: q.createdAt,
+        status: 'QUEUED_BRIDGE',
+      })
+    );
+    const nativeQueued = trajectory.queuedMessages ?? [];
+    const combined = [...nativeQueued, ...bridgeQueued];
+    if (combined.length === 0) {
+      return trajectory;
+    }
+    return {
+      ...trajectory,
+      queuedMessages: combined,
+    };
+  }
+
+  enqueueMessage(id: string, input: QueuedMessageInput): NormalizedTrajectory | undefined {
+    const media = input.media ?? [];
+    const contextItems = input.contextItems ?? [];
+    const item: StoredQueuedMessage = {
+      stepIndex: this.nextQueueSeq++,
+      cascadeId: id,
+      text: input.text,
+      model: input.model,
+      orchestratorExecutorModel: input.orchestratorExecutorModel,
+      media,
+      contextItems,
+      attachments: this.formatAttachmentLabels(media, contextItems),
+      createdAt: new Date().toISOString(),
+    };
+    const list = this.queuedByConversation.get(id) ?? [];
+    list.push(item);
+    this.queuedByConversation.set(id, list);
+
+    const existing = this.trajectories.get(id);
+    if (existing) {
+      const merged = this.mergeQueuedMessages(existing);
+      this.trajectoryHashes.set(id, JSON.stringify(merged));
+      this.trajectories.set(id, merged);
+      this.pushEvent({
+        type: 'trajectory_updated',
+        conversationId: id,
+        trajectory: merged,
+      });
+      return merged;
+    }
+    return undefined;
+  }
+
+  removeQueuedMessage(id: string, stepIndex: number): StoredQueuedMessage | null {
+    const list = this.queuedByConversation.get(id);
+    if (!list || list.length === 0) return null;
+    const idx = list.findIndex((q) => q.stepIndex === stepIndex);
+    if (idx < 0) return null;
+    const [removed] = list.splice(idx, 1);
+    if (list.length === 0) {
+      this.queuedByConversation.delete(id);
+    } else {
+      this.queuedByConversation.set(id, list);
+    }
+
+    const existing = this.trajectories.get(id);
+    if (existing) {
+      const base: NormalizedTrajectory = { ...existing, queuedMessages: undefined };
+      const merged = this.mergeQueuedMessages(base);
+      this.trajectoryHashes.set(id, JSON.stringify(merged));
+      this.trajectories.set(id, merged);
+      this.pushEvent({
+        type: 'trajectory_updated',
+        conversationId: id,
+        trajectory: merged,
+      });
+    }
+    return removed;
+  }
+
+  private async dispatchNextQueuedIfIdle(id: string): Promise<boolean> {
+    if (this.flushingQueue.has(id)) return false;
+    const list = this.queuedByConversation.get(id);
+    if (!list || list.length === 0) return false;
+
+    const next = list.shift()!;
+    if (list.length === 0) {
+      this.queuedByConversation.delete(id);
+    } else {
+      this.queuedByConversation.set(id, list);
+    }
+
+    this.flushingQueue.add(id);
+    try {
+      await this.rpc.sendUserCascadeMessage(id, next.text, {
+        model: next.model,
+        orchestratorExecutorModel: next.orchestratorExecutorModel,
+        media: next.media,
+        contextItems: next.contextItems,
+      });
+      return true;
+    } catch (err) {
+      // Restore item to front of queue if dispatch fails transiently
+      const current = this.queuedByConversation.get(id) ?? [];
+      current.unshift(next);
+      this.queuedByConversation.set(id, current);
+      this.pushEvent({
+        type: 'error',
+        conversationId: id,
+        message: err instanceof Error ? err.message : 'Failed to deliver queued message.',
+      });
+      return false;
+    } finally {
+      this.flushingQueue.delete(id);
+    }
   }
 
   getEventsSince(sinceSeq: number): BridgeEvent[] | null {
@@ -122,9 +286,23 @@ export class BridgeStateManager extends EventEmitter {
   }
 
   async refreshTrajectory(id: string): Promise<NormalizedTrajectory> {
-    const raw = await this.rpc.getCascadeTrajectory(id);
-    const summary = this.conversations.find((c) => c.id === id);
-    const normalized = normalizeTrajectory(id, raw, summary);
+    let raw = await this.rpc.getCascadeTrajectory(id);
+    let summary = this.conversations.find((c) => c.id === id);
+    let normalized = this.mergeQueuedMessages(normalizeTrajectory(id, raw, summary));
+
+    if (
+      normalized.status === 'idle' &&
+      !normalized.pendingApproval &&
+      (this.queuedByConversation.get(id)?.length ?? 0) > 0
+    ) {
+      const dispatched = await this.dispatchNextQueuedIfIdle(id);
+      if (dispatched) {
+        raw = await this.rpc.getCascadeTrajectory(id);
+        summary = this.conversations.find((c) => c.id === id);
+        normalized = this.mergeQueuedMessages(normalizeTrajectory(id, raw, summary));
+      }
+    }
+
     const hash = JSON.stringify(normalized);
 
     const prevStatus = this.previousStatuses.get(id);
@@ -181,6 +359,7 @@ export class BridgeStateManager extends EventEmitter {
   private hasActiveSessions(): boolean {
     return (
       this.watchedIds.size > 0 ||
+      this.queuedByConversation.size > 0 ||
       this.conversations.some(
         (c) => !c.archived && (c.status === 'running' || c.status === 'waiting_for_approval')
       )
@@ -206,8 +385,11 @@ export class BridgeStateManager extends EventEmitter {
         this.pushEvent({ type: 'status', status: this.getStatus() });
       }
 
-      // Refresh watched conversations + any active non-archived running/waiting conversations
-      const idsToRefresh = new Set<string>(this.watchedIds);
+      // Refresh watched conversations, queued conversations, and active running/waiting conversations
+      const idsToRefresh = new Set<string>([
+        ...this.watchedIds,
+        ...this.queuedByConversation.keys(),
+      ]);
       for (const conv of this.conversations) {
         if (!conv.archived && (conv.status === 'running' || conv.status === 'waiting_for_approval')) {
           idsToRefresh.add(conv.id);
