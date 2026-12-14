@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
                         onDownloadUpdate = { info -> viewModel.downloadAndInstallUpdate(info) },
                         onRetryInstallUpdate = { viewModel.retryInstallDownloadedApk() },
                         onDismissUpdate = { viewModel.dismissUpdateBanner() },
+                        onDismissError = { viewModel.clearError() },
                         onUnpair = { viewModel.unpair() }
                     )
                 } else {
@@ -114,6 +115,7 @@ class MainActivity : ComponentActivity() {
                         errorText = combinedError,
                         onBack = { viewModel.selectConversation(null) },
                         onRefresh = { viewModel.refreshNow() },
+                        onDismissError = { viewModel.clearError() },
                         onSelectModel = { modelId -> viewModel.selectModel(modelId) },
                         onUpdateOrchestratorSettings = { orchModel, execModel ->
                             viewModel.updateOrchestratorSettings(orchModel, execModel)

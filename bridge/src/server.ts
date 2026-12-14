@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import qrcode from 'qrcode-terminal';
 import { WebSocketServer, WebSocket } from 'ws';
-import { ConnectRpcClient } from './connectrpc.js';
+import { ConnectRpcClient, ConnectRpcError } from './connectrpc.js';
 import { WebPushManager, type PushSubscriptionRecord } from './push.js';
 import { BridgeStateManager } from './state.js';
 import { getLocalUpdateInfo, streamUpdateApk, syncUpdateFromGitHub } from './updates.js';
@@ -818,8 +818,8 @@ const server = http.createServer(async (req, res) => {
       const action = convMatch[2];
 
       if (req.method === 'GET' && !action) {
-        state.watchConversation(cascadeId);
         const trajectory = await state.refreshTrajectory(cascadeId);
+        state.watchConversation(cascadeId, false);
         sendJson(res, 200, { seq: state.getStatus().seq, trajectory });
         return;
       }
@@ -1029,8 +1029,12 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 404, { error: `Route not found: ${req.method} ${url.pathname}` });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    const httpStatus =
+      err instanceof ConnectRpcError && err.statusCode >= 400 && err.statusCode < 500
+        ? err.statusCode
+        : 502;
     console.error('[bridge] request error:', req.method, url.pathname, message);
-    sendJson(res, 502, { error: message });
+    sendJson(res, httpStatus, { error: message });
   }
 });
 
@@ -1125,6 +1129,11 @@ wss.on('connection', (rawWs: WebSocket, _req: http.IncomingMessage, url: URL) =>
               trajectory: cached,
             } satisfies BridgeEvent)
           );
+        }
+      } else if (msg.type === 'unwatch') {
+        if (ws.watchedId) {
+          state.unwatchConversation(ws.watchedId);
+          ws.watchedId = undefined;
         }
       } else if (msg.type === 'ping') {
         ws.send(JSON.stringify({ type: 'pong', timestamp: new Date().toISOString() }));
