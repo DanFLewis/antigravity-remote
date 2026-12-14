@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
                 val defaultModel by viewModel.defaultModel.collectAsState()
                 val selectedModelId by viewModel.selectedModelId.collectAsState()
                 val permissionSettings by viewModel.permissionSettings.collectAsState()
+                val orchestratorSettings by viewModel.orchestratorSettings.collectAsState()
                 val usageSummary by viewModel.usageSummary.collectAsState()
                 val contextCatalog by viewModel.contextCatalog.collectAsState()
                 val isLoadingContext by viewModel.isLoadingContext.collectAsState()
@@ -104,6 +105,7 @@ class MainActivity : ComponentActivity() {
                         defaultModelId = defaultModel,
                         selectedModelId = selectedModelId,
                         permissionSettings = permissionSettings,
+                        orchestratorSettings = orchestratorSettings,
                         contextCatalog = contextCatalog,
                         isLoadingContext = isLoadingContext,
                         draftAttachments = draftAttachments,
@@ -113,6 +115,9 @@ class MainActivity : ComponentActivity() {
                         onBack = { viewModel.selectConversation(null) },
                         onRefresh = { viewModel.refreshNow() },
                         onSelectModel = { modelId -> viewModel.selectModel(modelId) },
+                        onUpdateOrchestratorSettings = { orchModel, execModel ->
+                            viewModel.updateOrchestratorSettings(orchModel, execModel)
+                        },
                         onChangePermissionPreset = { preset -> viewModel.updatePermissionPreset(preset) },
                         onLoadContextCatalog = { query -> viewModel.loadContextCatalog(activeId, query) },
                         onAttachLocalUri = { uri -> viewModel.attachLocalUri(uri) },
@@ -120,6 +125,12 @@ class MainActivity : ComponentActivity() {
                         onAttachTextSnippet = { label, content -> viewModel.attachTextSnippet(label, content) },
                         onRemoveDraftAttachment = { id -> viewModel.removeDraftAttachment(id) },
                         onSendMessage = { text -> viewModel.sendMessage(activeId, text) },
+                        onSendQueuedNow = { stepIndex, text ->
+                            viewModel.sendQueuedMessageNow(activeId, stepIndex, text)
+                        },
+                        onDeleteQueued = { stepIndex ->
+                            viewModel.deleteQueuedMessage(activeId, stepIndex)
+                        },
                         onApprove = { stepIndex, approved, kind ->
                             viewModel.submitApproval(activeId, stepIndex, approved, kind)
                         },

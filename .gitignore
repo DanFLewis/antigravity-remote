@@ -4,6 +4,7 @@ bridge/dist/
 bridge/updates/
 bridge/.bridge-secret.json
 bridge/.bridge-push.json
+bridge/.bridge-orchestrator.json
 bridge/probe-report.json
 
 # Android / Gradle

@@ -59,7 +59,17 @@ data class NormalizedStep(
     val attachments: List<String> = emptyList(),
     val status: String? = null,
     val timestamp: String? = null,
+    val isQueued: Boolean = false,
     val pendingApproval: PendingApproval? = null
+)
+
+@Serializable
+data class QueuedMessage(
+    val stepIndex: Int,
+    val text: String = "",
+    val attachments: List<String> = emptyList(),
+    val timestamp: String? = null,
+    val status: String? = null
 )
 
 @Serializable
@@ -87,6 +97,7 @@ data class NormalizedTrajectory(
     val status: String = "idle",
     val updatedAt: String? = null,
     val steps: List<NormalizedStep> = emptyList(),
+    val queuedMessages: List<QueuedMessage> = emptyList(),
     val pendingApproval: PendingApproval? = null,
     val rawStepCount: Int = 0
 )
@@ -143,8 +154,42 @@ data class ContextAttachmentPayload(
 data class SendMessageRequest(
     val text: String = "",
     val model: String? = null,
+    val deliveryStrategy: String? = null,
+    val orchestratorExecutorModel: String? = null,
     val media: List<MediaAttachmentPayload> = emptyList(),
     val contextItems: List<ContextAttachmentPayload> = emptyList()
+)
+
+@Serializable
+data class QueueDeleteRequest(
+    val stepIndex: Int
+)
+
+@Serializable
+data class QueueSendNowRequest(
+    val stepIndex: Int,
+    val text: String? = null,
+    val model: String? = null
+)
+
+@Serializable
+data class OrchestratorSettings(
+    val orchestratorModel: String? = null,
+    val orchestratorExecutorModel: String? = null,
+    val defaultModel: String? = null
+)
+
+@Serializable
+data class OrchestratorSettingsState(
+    val settings: OrchestratorSettings = OrchestratorSettings(),
+    val presets: List<ModelOption> = emptyList(),
+    val models: List<ModelOption> = emptyList()
+)
+
+@Serializable
+data class UpdateOrchestratorRequest(
+    val orchestratorModel: String? = null,
+    val orchestratorExecutorModel: String? = null
 )
 
 @Serializable

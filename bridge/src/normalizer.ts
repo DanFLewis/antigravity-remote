@@ -4,6 +4,7 @@ import type {
   NormalizedStep,
   NormalizedTrajectory,
   PendingApproval,
+  QueuedMessage,
 } from './types.js';
 
 type AnyRecord = Record<string, unknown>;
@@ -280,11 +281,16 @@ export function normalizeStep(rawStep: unknown, index: number): NormalizedStep {
       }
     }
 
+    const isQueued =
+      status?.toUpperCase() === 'CORTEX_STEP_STATUS_QUEUED' ||
+      Boolean(userInput.isQueuedMessage);
+
     return {
       index,
       kind: 'user',
       content: content || (attachments.length > 0 ? '' : '(empty prompt)'),
       ...(attachments.length > 0 ? { attachments } : {}),
+      ...(isQueued ? { isQueued: true } : {}),
       status,
       timestamp,
     };
@@ -548,12 +554,23 @@ export function normalizeTrajectory(
   const rawSteps = Array.isArray(trajectory.steps) ? trajectory.steps : [];
 
   const steps: NormalizedStep[] = [];
+  const queuedMessages: QueuedMessage[] = [];
   let pendingApproval: PendingApproval | undefined;
 
   rawSteps.forEach((rawStep, idx) => {
     const normalized = normalizeStep(rawStep, idx);
     if (normalized.pendingApproval) {
       pendingApproval = normalized.pendingApproval;
+    }
+    if (normalized.isQueued) {
+      queuedMessages.push({
+        stepIndex: idx,
+        text: normalized.content === '(empty prompt)' ? '' : normalized.content,
+        ...(normalized.attachments ? { attachments: normalized.attachments } : {}),
+        ...(normalized.timestamp ? { timestamp: normalized.timestamp } : {}),
+        ...(normalized.status ? { status: normalized.status } : {}),
+      });
+      return;
     }
     // Filter out empty internal housekeeping steps unless they need approval
     if (normalized.kind !== 'unknown' || normalized.pendingApproval) {
@@ -594,6 +611,7 @@ export function normalizeTrajectory(
       fallbackSummary?.updatedAt ??
       new Date().toISOString(),
     steps,
+    ...(queuedMessages.length > 0 ? { queuedMessages } : {}),
     pendingApproval,
     rawStepCount: rawSteps.length,
   };

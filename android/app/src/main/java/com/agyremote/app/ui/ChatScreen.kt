@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
@@ -80,9 +82,12 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -99,8 +104,10 @@ import com.agyremote.app.model.DraftAttachment
 import com.agyremote.app.model.ModelOption
 import com.agyremote.app.model.NormalizedStep
 import com.agyremote.app.model.NormalizedTrajectory
+import com.agyremote.app.model.OrchestratorSettingsState
 import com.agyremote.app.model.PendingApproval
 import com.agyremote.app.model.PermissionSettingsState
+import com.agyremote.app.model.QueuedMessage
 import java.time.Duration
 import java.time.Instant
 
@@ -133,6 +140,7 @@ fun ChatScreen(
     defaultModelId: String?,
     selectedModelId: String?,
     permissionSettings: PermissionSettingsState?,
+    orchestratorSettings: OrchestratorSettingsState?,
     contextCatalog: ContextCatalog?,
     isLoadingContext: Boolean,
     draftAttachments: List<DraftAttachment>,
@@ -142,6 +150,7 @@ fun ChatScreen(
     onBack: () -> Unit,
     onRefresh: () -> Unit,
     onSelectModel: (String?) -> Unit,
+    onUpdateOrchestratorSettings: (orchestratorModel: String?, orchestratorExecutorModel: String?) -> Unit,
     onChangePermissionPreset: (String) -> Unit,
     onLoadContextCatalog: (String) -> Unit,
     onAttachLocalUri: (Uri) -> Unit,
@@ -149,6 +158,8 @@ fun ChatScreen(
     onAttachTextSnippet: (String, String) -> Unit,
     onRemoveDraftAttachment: (String) -> Unit,
     onSendMessage: (String) -> Unit,
+    onSendQueuedNow: (stepIndex: Int, text: String?) -> Unit,
+    onDeleteQueued: (stepIndex: Int) -> Unit,
     onApprove: (stepIndex: Int, approved: Boolean, kind: String?) -> Unit,
     onCancel: () -> Unit
 ) {
@@ -157,8 +168,10 @@ fun ChatScreen(
     var showAttachmentSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
     var showPermissionSheet by remember { mutableStateOf(false) }
+    val expandedKeys = remember(trajectory?.id) { mutableStateMapOf<String, Boolean>() }
 
     val steps = trajectory?.steps.orEmpty()
+    val queuedMessages = trajectory?.queuedMessages.orEmpty()
     val status = trajectory?.status ?: "idle"
     val pendingApproval = trajectory?.pendingApproval
     val timeline = remember(steps, status) { buildTimelineItems(steps, status == "running") }
@@ -193,7 +206,11 @@ fun ChatScreen(
 
     LaunchedEffect(timeline.size) {
         if (timeline.isNotEmpty()) {
-            listState.animateScrollToItem(timeline.lastIndex)
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val nearBottom = !listState.canScrollForward || lastVisible >= (timeline.lastIndex - 2)
+            if (nearBottom) {
+                listState.animateScrollToItem(timeline.lastIndex)
+            }
         }
     }
 
@@ -292,6 +309,21 @@ fun ChatScreen(
                     )
                 }
 
+                if (queuedMessages.isNotEmpty()) {
+                    QueuedMessagesBanner(
+                        queuedMessages = queuedMessages,
+                        disabled = isSending,
+                        onSendNow = { msg -> onSendQueuedNow(msg.stepIndex, msg.text) },
+                        onEdit = { msg ->
+                            onDeleteQueued(msg.stepIndex)
+                            if (msg.text.isNotBlank()) {
+                                draft = msg.text
+                            }
+                        },
+                        onDelete = { msg -> onDeleteQueued(msg.stepIndex) }
+                    )
+                }
+
                 if (draftAttachments.isNotEmpty()) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -348,7 +380,11 @@ fun ChatScreen(
                             ) {
                                 if (draft.isEmpty()) {
                                     Text(
-                                        text = "Ask Antigravity...",
+                                        text = if (status == "running" || status == "waiting_for_approval") {
+                                            "Queue follow-up message..."
+                                        } else {
+                                            "Ask Antigravity..."
+                                        },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -528,8 +564,15 @@ fun ChatScreen(
                     ) {
                         items(timeline, key = { it.itemKey }) { item ->
                             when (item) {
-                                is ChatTimelineItem.SingleStep -> StepCard(step = item.step)
-                                is ChatTimelineItem.ActivityGroup -> WorkedActivityGroup(group = item)
+                                is ChatTimelineItem.SingleStep -> StepCard(
+                                    step = item.step,
+                                    expandedKeys = expandedKeys,
+                                    parentGroupKey = null
+                                )
+                                is ChatTimelineItem.ActivityGroup -> WorkedActivityGroup(
+                                    group = item,
+                                    expandedKeys = expandedKeys
+                                )
                             }
                         }
                     }
@@ -565,6 +608,8 @@ fun ChatScreen(
         ModelPickerSheet(
             models = models,
             selectedModelId = selectedModelId ?: trajectory?.activeModel ?: defaultModelId,
+            orchestratorSettings = orchestratorSettings,
+            onUpdateOrchestratorSettings = onUpdateOrchestratorSettings,
             onSelect = { modelId ->
                 onSelectModel(modelId)
                 showModelSheet = false
@@ -596,10 +641,9 @@ private fun buildTimelineItems(
         if (activityBuffer.isEmpty()) return
         val copy = activityBuffer.toList()
         val firstIdx = copy.first().index
-        val lastIdx = copy.last().index
         result.add(
             ChatTimelineItem.ActivityGroup(
-                itemKey = "group:$firstIdx-$lastIdx",
+                itemKey = "group:$firstIdx",
                 steps = copy,
                 isLive = isLast && isChatRunning
             )
@@ -724,9 +768,12 @@ private fun summarizeActivity(steps: List<NormalizedStep>): String {
 }
 
 @Composable
-private fun WorkedActivityGroup(group: ChatTimelineItem.ActivityGroup) {
-    // Auto-expand live working trace; collapse completed groups by default
-    var expanded by remember(group.itemKey) { mutableStateOf(group.isLive) }
+private fun WorkedActivityGroup(
+    group: ChatTimelineItem.ActivityGroup,
+    expandedKeys: SnapshotStateMap<String, Boolean>
+) {
+    // Keep user-toggled expansion stable even as new steps or subheadings arrive
+    val expanded = expandedKeys[group.itemKey] ?: group.isLive
     val headerTitle = remember(group.steps, group.isLive) {
         formatDurationLabel(group.steps, group.isLive)
     }
@@ -735,7 +782,11 @@ private fun WorkedActivityGroup(group: ChatTimelineItem.ActivityGroup) {
 
     // If it's a single simple step (e.g. a single Thought or single Command), render directly without double nesting
     if (group.steps.size == 1 && !group.isLive) {
-        StepCard(step = group.steps.first())
+        StepCard(
+            step = group.steps.first(),
+            expandedKeys = expandedKeys,
+            parentGroupKey = null
+        )
         return
     }
 
@@ -745,7 +796,7 @@ private fun WorkedActivityGroup(group: ChatTimelineItem.ActivityGroup) {
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable { expanded = !expanded }
+                .clickable { expandedKeys[group.itemKey] = !expanded }
                 .padding(horizontal = 4.dp, vertical = 5.dp)
         ) {
             Icon(
@@ -799,8 +850,20 @@ private fun WorkedActivityGroup(group: ChatTimelineItem.ActivityGroup) {
                 ) {
                     for (sub in subItems) {
                         when (sub) {
-                            is SubGroupItem.Single -> StepCard(step = sub.step)
-                            is SubGroupItem.Batch -> ActivitySubBatch(sub)
+                            is SubGroupItem.Single -> key("step:${sub.step.index}") {
+                                StepCard(
+                                    step = sub.step,
+                                    expandedKeys = expandedKeys,
+                                    parentGroupKey = group.itemKey
+                                )
+                            }
+                            is SubGroupItem.Batch -> key("batch:${sub.kind}:${sub.steps.first().index}") {
+                                ActivitySubBatch(
+                                    batch = sub,
+                                    groupKey = group.itemKey,
+                                    expandedKeys = expandedKeys
+                                )
+                            }
                         }
                     }
                 }
@@ -810,7 +873,11 @@ private fun WorkedActivityGroup(group: ChatTimelineItem.ActivityGroup) {
 }
 
 @Composable
-private fun ActivitySubBatch(batch: SubGroupItem.Batch) {
+private fun ActivitySubBatch(
+    batch: SubGroupItem.Batch,
+    groupKey: String,
+    expandedKeys: SnapshotStateMap<String, Boolean>
+) {
     val label = when (batch.kind) {
         "command" -> "Executed ${batch.steps.size} commands"
         "read" -> "Read ${batch.steps.size} files"
@@ -825,6 +892,8 @@ private fun ActivitySubBatch(batch: SubGroupItem.Batch) {
     }
     val totalAdds = if (batch.kind == "file_diff") batch.steps.sumOf { it.diffAdditions ?: 0 } else null
     val totalDels = if (batch.kind == "file_diff") batch.steps.sumOf { it.diffDeletions ?: 0 } else null
+    val batchKey = "batch:${batch.kind}:${batch.steps.first().index}"
+    val isBatchExpanded = expandedKeys[batchKey] ?: false
 
     DisclosureSection(
         icon = {
@@ -838,11 +907,124 @@ private fun ActivitySubBatch(batch: SubGroupItem.Batch) {
         title = label,
         additions = totalAdds,
         deletions = totalDels,
-        hasContent = true
+        hasContent = true,
+        expanded = isBatchExpanded,
+        onToggle = {
+            val next = !isBatchExpanded
+            expandedKeys[batchKey] = next
+            if (next) expandedKeys[groupKey] = true
+        }
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             for (step in batch.steps) {
-                StepCard(step = step)
+                key("step:${step.index}") {
+                    StepCard(
+                        step = step,
+                        expandedKeys = expandedKeys,
+                        parentGroupKey = groupKey
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueuedMessagesBanner(
+    queuedMessages: List<QueuedMessage>,
+    disabled: Boolean,
+    onSendNow: (QueuedMessage) -> Unit,
+    onEdit: (QueuedMessage) -> Unit,
+    onDelete: (QueuedMessage) -> Unit
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+    ) {
+        for (queued in queuedMessages) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Schedule,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Message queued • Sends after current work finishes",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    if (queued.text.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = queued.text,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (queued.attachments.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Attachments: ${queued.attachments.joinToString(", ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            onClick = { onEdit(queued) },
+                            enabled = !disabled,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Edit", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = { onDelete(queued) },
+                            enabled = !disabled,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Delete", style = MaterialTheme.typography.labelSmall)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Button(
+                            onClick = { onSendNow(queued) },
+                            enabled = !disabled,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Send Now", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
             }
         }
     }
@@ -929,7 +1111,21 @@ private fun StickyApprovalBar(
 }
 
 @Composable
-private fun StepCard(step: NormalizedStep) {
+private fun StepCard(
+    step: NormalizedStep,
+    expandedKeys: SnapshotStateMap<String, Boolean>,
+    parentGroupKey: String?
+) {
+    val stepKey = "step:${step.index}"
+    val isStepExpanded = expandedKeys[stepKey] ?: false
+    val toggleStep = {
+        val next = !isStepExpanded
+        expandedKeys[stepKey] = next
+        if (next && parentGroupKey != null) {
+            expandedKeys[parentGroupKey] = true
+        }
+    }
+
     when (step.kind) {
         "user" -> {
             Column(
@@ -1016,7 +1212,9 @@ private fun StepCard(step: NormalizedStep) {
                     )
                 },
                 title = "Thought",
-                hasContent = thinkingText.isNotBlank()
+                hasContent = thinkingText.isNotBlank(),
+                expanded = isStepExpanded,
+                onToggle = toggleStep
             ) {
                 MarkdownBody(
                     text = thinkingText,
@@ -1042,7 +1240,9 @@ private fun StepCard(step: NormalizedStep) {
                 },
                 title = title,
                 preview = preview,
-                hasContent = cmdLine.isNotBlank() || cmdOut.isNotBlank() || step.content.isNotBlank()
+                hasContent = cmdLine.isNotBlank() || cmdOut.isNotBlank() || step.content.isNotBlank(),
+                expanded = isStepExpanded,
+                onToggle = toggleStep
             ) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
@@ -1106,7 +1306,9 @@ private fun StepCard(step: NormalizedStep) {
                 preview = pathPreview,
                 additions = step.diffAdditions,
                 deletions = step.diffDeletions,
-                hasContent = diffText.isNotBlank()
+                hasContent = diffText.isNotBlank(),
+                expanded = isStepExpanded,
+                onToggle = toggleStep
             ) {
                 DiffBlock(diffText = diffText)
             }
@@ -1126,7 +1328,9 @@ private fun StepCard(step: NormalizedStep) {
                 },
                 title = label,
                 preview = step.content.takeIf { it.isNotBlank() },
-                hasContent = step.content.isNotBlank()
+                hasContent = step.content.isNotBlank(),
+                expanded = isStepExpanded,
+                onToggle = toggleStep
             ) {
                 SelectionContainer {
                     Text(
@@ -1149,9 +1353,10 @@ private fun DisclosureSection(
     additions: Int? = null,
     deletions: Int? = null,
     hasContent: Boolean,
+    expanded: Boolean,
+    onToggle: () -> Unit,
     content: @Composable () -> Unit
 ) {
-    var expanded by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -1159,7 +1364,7 @@ private fun DisclosureSection(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
-                .clickable(enabled = hasContent) { expanded = !expanded }
+                .clickable(enabled = hasContent) { onToggle() }
                 .padding(horizontal = 4.dp, vertical = 5.dp)
         ) {
             Icon(
@@ -1509,9 +1714,21 @@ private fun AttachmentContextSheet(
 private fun ModelPickerSheet(
     models: List<ModelOption>,
     selectedModelId: String?,
+    orchestratorSettings: OrchestratorSettingsState?,
+    onUpdateOrchestratorSettings: (orchestratorModel: String?, orchestratorExecutorModel: String?) -> Unit,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var showOrchestratorOptions by remember { mutableStateOf(false) }
+    var pickingRole by remember { mutableStateOf<String?>(null) } // "orchestrator" | "executor" | null
+    val currentSettings = orchestratorSettings?.settings
+    val nonOrchestratorModels = remember(models) {
+        models.filterNot { it.label.contains("Orchestrator", ignoreCase = true) }
+    }
+    val orchestratorModels = remember(models) {
+        models.filter { it.label.contains("Orchestrator", ignoreCase = true) }
+    }
+
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
@@ -1519,93 +1736,322 @@ private fun ModelPickerSheet(
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
         ) {
-            Text(
-                text = "Select Model",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(Modifier.height(10.dp))
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 400.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                items(models, key = { it.id }) { model ->
-                    val isSelected = model.id == selectedModelId
-                    Surface(
-                        color = if (isSelected) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surface
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onSelect(model.id) }
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = model.label,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    if (!model.tagTitle.isNullOrBlank()) {
-                                        Spacer(Modifier.width(6.dp))
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.surfaceVariant,
-                                            shape = RoundedCornerShape(999.dp)
-                                        ) {
-                                            Text(
-                                                text = model.tagTitle,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
+                Text(
+                    text = when (pickingRole) {
+                        "orchestrator" -> "Select Orchestrator Model"
+                        "executor" -> "Select Executor Model"
+                        else -> "Select Model"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                if (pickingRole != null) {
+                    TextButton(onClick = { pickingRole = null }) {
+                        Text("Back")
+                    }
+                } else {
+                    TextButton(onClick = { showOrchestratorOptions = !showOrchestratorOptions }) {
+                        Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Orchestrator")
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+
+            if (pickingRole != null) {
+                val activeForRole = if (pickingRole == "orchestrator") {
+                    currentSettings?.orchestratorModel
+                } else {
+                    currentSettings?.orchestratorExecutorModel
+                }
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                ) {
+                    item {
+                        Surface(
+                            color = if (activeForRole.isNullOrBlank()) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surface
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (activeForRole.isNullOrBlank()) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    if (pickingRole == "orchestrator") {
+                                        onUpdateOrchestratorSettings("", currentSettings?.orchestratorExecutorModel)
+                                    } else {
+                                        onUpdateOrchestratorSettings(currentSettings?.orchestratorModel, "")
                                     }
+                                    pickingRole = null
                                 }
-                                if (!model.tagDescription.isNullOrBlank()) {
-                                    Text(
-                                        text = model.tagDescription,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = "Auto / Preset Default",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (activeForRole.isNullOrBlank()) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 }
                             }
-                            if (model.remainingFraction != null) {
-                                val pct = (model.remainingFraction * 100).toInt()
+                        }
+                    }
+                    items(nonOrchestratorModels, key = { it.id }) { m ->
+                        val isChosen = m.id == activeForRole
+                        Surface(
+                            color = if (isChosen) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isChosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    if (pickingRole == "orchestrator") {
+                                        onUpdateOrchestratorSettings(m.id, currentSettings?.orchestratorExecutorModel)
+                                    } else {
+                                        onUpdateOrchestratorSettings(currentSettings?.orchestratorModel, m.id)
+                                    }
+                                    pickingRole = null
+                                }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
                                 Text(
-                                    text = "$pct%",
-                                    fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    text = m.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f)
                                 )
-                            }
-                            if (isSelected) {
-                                Spacer(Modifier.width(8.dp))
-                                Icon(
-                                    Icons.Default.Check,
-                                    contentDescription = "Selected",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp)
-                                )
+                                if (isChosen) {
+                                    Icon(
+                                        Icons.Default.Check,
+                                        contentDescription = "Selected",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
+            } else {
+                AnimatedVisibility(visible = showOrchestratorOptions) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(12.dp)
+                        ) {
+                            Text(
+                                text = "Orchestrator Options",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Configure planner & offloaded executor models used when running Orchestrator.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            val orchLabel = models.firstOrNull { it.id == currentSettings?.orchestratorModel }?.label
+                                ?: "Auto / Preset Default"
+                            val execLabel = models.firstOrNull { it.id == currentSettings?.orchestratorExecutorModel }?.label
+                                ?: "Auto / Preset Default"
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { pickingRole = "orchestrator" }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Orchestrator Model", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(orchLabel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                                    }
+                                    Icon(Icons.Default.ChevronRight, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { pickingRole = "executor" }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Executor Model (Offload)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(execLabel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                                    }
+                                    Icon(Icons.Default.ChevronRight, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                ) {
+                    if (orchestratorModels.isNotEmpty()) {
+                        item {
+                            Text(
+                                text = "Orchestrator",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(vertical = 2.dp)
+                            )
+                        }
+                        items(orchestratorModels, key = { it.id }) { model ->
+                            val isSelected = model.id == selectedModelId
+                            ModelPickerRow(model = model, isSelected = isSelected, onClick = { onSelect(model.id) })
+                        }
+                        item {
+                            Text(
+                                text = "All Models",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                            )
+                        }
+                    }
+                    items(nonOrchestratorModels, key = { it.id }) { model ->
+                        val isSelected = model.id == selectedModelId
+                        ModelPickerRow(model = model, isSelected = isSelected, onClick = { onSelect(model.id) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelPickerRow(
+    model: ModelOption,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (isSelected) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(
+            1.dp,
+            if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = model.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (!model.tagTitle.isNullOrBlank()) {
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text(
+                                text = model.tagTitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                if (!model.tagDescription.isNullOrBlank()) {
+                    Text(
+                        text = model.tagDescription,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (model.remainingFraction != null) {
+                val pct = (model.remainingFraction * 100).toInt()
+                Text(
+                    text = "$pct%",
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (isSelected) {
+                Spacer(Modifier.width(8.dp))
+                Icon(
+                    Icons.Default.Check,
+                    contentDescription = "Selected",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
             }
         }
     }

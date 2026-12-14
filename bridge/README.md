@@ -58,13 +58,16 @@ All `/api/*` and `/ws` endpoints require `Authorization: Bearer <token>` (or `?t
 - `POST /api/update/sync` — Pull the latest signed GitHub Release APK into `bridge/updates/` via direct HTTPS (with `gh` CLI fallback)
 - `GET /api/update/apk` — Stream staged `antigravity-remote.apk` with `Content-Length` and `X-APK-SHA256`
 - `GET /api/models` — List available Antigravity models & remaining quota metadata
+- `GET /api/orchestrator` / `POST /api/orchestrator` — Read/update desktop Orchestrator model & executor model settings
 - `GET /api/usage` — Return live 5h/weekly quota buckets, plan credits, and per-model remaining quota
 - `GET /api/permissions` / `POST /api/permissions` — Read/update desktop agent permission preset mode
 - `GET /api/context` — Enumerate attachable workspace files, skills, rules, workflows, and conversations
 - `GET /api/conversations` — List all Antigravity GUI conversations (hides archived & internal subagent chats by default)
 - `POST /api/conversations` — Start a new conversation (`{ workspaceUri? }`)
-- `GET /api/conversations/:id` — Fetch normalized trajectory + pending approval
-- `POST /api/conversations/:id/messages` — Send a prompt (`{ text, model?, media?, contextItems? }`)
+- `GET /api/conversations/:id` — Fetch normalized trajectory, queued messages, and pending approval
+- `POST /api/conversations/:id/messages` — Send or queue a prompt (`{ text, model?, deliveryStrategy?, media?, contextItems? }`)
+- `POST /api/conversations/:id/queue/send-now` — Promote a queued message to inject immediately (`{ stepIndex, model? }`)
+- `POST /api/conversations/:id/queue/delete` — Remove a queued message (`{ stepIndex }`)
 - `POST /api/conversations/:id/approve` — Approve/deny interaction (`{ stepIndex, approved, kind? }`)
 - `POST /api/conversations/:id/cancel` — Cancel active generation
 - `WS /ws?token=<token>&sinceSeq=<seq>` — Real-time events + missed-event replay
