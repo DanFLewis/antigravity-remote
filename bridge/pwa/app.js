@@ -434,7 +434,7 @@ async function sendMessage() {
     const isBusy = status === 'running' || status === 'waiting_for_approval';
     const payload = {
       text,
-      model: effectiveModelId() || undefined,
+      model: modelForOutgoingMessage(),
       deliveryStrategy: isBusy ? 'when_idle' : undefined,
       orchestratorExecutorModel: state.orchestratorState?.settings?.orchestratorExecutorModel || undefined,
       media: state.pendingMedia.length > 0 ? state.pendingMedia : undefined,
@@ -490,7 +490,7 @@ async function sendQueuedMessageNow(stepIndex, text) {
         body: JSON.stringify({
           stepIndex,
           text,
-          model: effectiveModelId() || undefined,
+          model: modelForOutgoingMessage(),
         }),
       }
     );
@@ -802,6 +802,14 @@ function effectiveModelId() {
     );
   }
   return state.defaultModel || null;
+}
+
+function modelForOutgoingMessage() {
+  if (state.selectedModel) {
+    return resolveCatalogModel(state.selectedModel, null)?.id || state.selectedModel;
+  }
+  const isNewChat = !state.trajectory || !Array.isArray(state.trajectory.steps) || state.trajectory.steps.length === 0;
+  return isNewChat ? state.defaultModel || undefined : undefined;
 }
 
 function currentModelLabel() {

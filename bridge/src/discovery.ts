@@ -633,3 +633,17 @@ export async function discoverAntigravityServer(): Promise<{
 
   return { server: null, candidates, attempts };
 }
+
+/**
+ * Reads the user's last selected agent model from Antigravity's local state file if present.
+ */
+export function readLastSelectedAgentModel(): string | undefined {
+  const statePath = path.join(os.homedir(), '.gemini', 'antigravity', 'antigravity_state.pbtxt');
+  try {
+    const content = fs.readFileSync(statePath, 'utf8');
+    const match = content.match(/^\s*last_selected_agent_model:\s*(MODEL_[A-Z0-9_]+)/m);
+    return match?.[1];
+  } catch {
+    return undefined;
+  }
+}

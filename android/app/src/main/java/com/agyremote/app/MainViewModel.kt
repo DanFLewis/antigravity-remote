@@ -470,6 +470,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return modelId
     }
 
+    private fun modelForOutgoingMessage(conversationId: String): String? {
+        _selectedModelId.value?.let { return resolveCatalogModelId(it, null) }
+        val traj = trajectories.value[conversationId]
+        val isNewChat = traj == null || traj.steps.isEmpty()
+        return if (isNewChat) defaultModel.value else null
+    }
+
     fun sendMessage(conversationId: String, text: String) {
         val trimmed = text.trim()
         val drafts = _draftAttachments.value
@@ -478,9 +485,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val mediaList = drafts.mapNotNull { it.media }
         val contextList = drafts.mapNotNull { it.context }
         val traj = trajectories.value[conversationId]
-        val modelToSend = _selectedModelId.value
-            ?: resolveCatalogModelId(traj?.activeModel, traj?.activeModelLabel)
-            ?: defaultModel.value
+        val modelToSend = modelForOutgoingMessage(conversationId)
         val curStatus = traj?.status
         val strategy = if (curStatus == "running" || curStatus == "waiting_for_approval") "when_idle" else null
         val execModel = orchestratorSettings.value?.settings?.orchestratorExecutorModel
@@ -508,10 +513,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendQueuedMessageNow(conversationId: String, stepIndex: Int, text: String? = null) {
-        val traj = trajectories.value[conversationId]
-        val modelToSend = _selectedModelId.value
-            ?: resolveCatalogModelId(traj?.activeModel, traj?.activeModelLabel)
-            ?: defaultModel.value
+        val modelToSend = modelForOutgoingMessage(conversationId)
         viewModelScope.launch {
             _isSending.value = true
             _actionError.value = null
