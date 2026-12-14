@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
                 val usageSummary by viewModel.usageSummary.collectAsState()
                 val contextCatalog by viewModel.contextCatalog.collectAsState()
                 val isLoadingContext by viewModel.isLoadingContext.collectAsState()
+                val slashCommands by viewModel.slashCommands.collectAsState()
                 val draftAttachments by viewModel.draftAttachments.collectAsState()
 
                 val combinedError = actionError ?: connectionError
@@ -107,6 +108,7 @@ class MainActivity : ComponentActivity() {
                         selectedModelId = selectedModelId,
                         permissionSettings = permissionSettings,
                         orchestratorSettings = orchestratorSettings,
+                        slashCommands = slashCommands,
                         contextCatalog = contextCatalog,
                         isLoadingContext = isLoadingContext,
                         draftAttachments = draftAttachments,
@@ -115,6 +117,7 @@ class MainActivity : ComponentActivity() {
                         errorText = combinedError,
                         onBack = { viewModel.selectConversation(null) },
                         onRefresh = { viewModel.refreshNow() },
+                        onRefreshSlashCommands = { viewModel.refreshSlashCommands(activeId) },
                         onDismissError = { viewModel.clearError() },
                         onSelectModel = { modelId -> viewModel.selectModel(modelId) },
                         onUpdateOrchestratorSettings = { orchModel, execModel ->

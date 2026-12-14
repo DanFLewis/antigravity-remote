@@ -8,6 +8,7 @@ import qrcode from 'qrcode-terminal';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ConnectRpcClient, ConnectRpcError } from './connectrpc.js';
 import { WebPushManager, type PushSubscriptionRecord } from './push.js';
+import { extractSlashCommands } from './normalizer.js';
 import { BridgeStateManager } from './state.js';
 import { getLocalUpdateInfo, streamUpdateApk, syncUpdateFromGitHub } from './updates.js';
 import type {
@@ -24,9 +25,21 @@ import type {
   PermissionSettingsState,
   QuotaBucket,
   QuotaGroup,
+  SlashCommandInfo,
   UsageCredits,
   UsageSummary,
 } from './types.js';
+
+async function resolveAvailableSlashCommands(
+  client: ConnectRpcClient,
+  cascadeId: string,
+  text: string
+): Promise<SlashCommandInfo[] | undefined> {
+  if (!text.includes('/')) return undefined;
+  const raw = await client.getSlashCommands(cascadeId).catch(() => ({}));
+  const { infos } = extractSlashCommands(raw);
+  return infos.length > 0 ? infos : undefined;
+}
 
 const PERMISSION_PRESETS: PermissionPresetOption[] = [
   {
@@ -792,6 +805,42 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // GET /api/slash-commands
+    if (req.method === 'GET' && url.pathname === '/api/slash-commands') {
+      const requestedId = url.searchParams.get('conversationId')?.trim() || undefined;
+      const query = (url.searchParams.get('q') ?? '').trim().toLowerCase();
+
+      let targetCascadeId = requestedId;
+      if (!targetCascadeId) {
+        let convs = state.getConversations(false);
+        if (convs.length === 0) {
+          convs = await state.refreshConversations(false).catch(() => []);
+        }
+        const sorted = [...convs].sort(
+          (a, b) => (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0)
+        );
+        targetCascadeId = sorted[0]?.id;
+      }
+
+      if (!targetCascadeId) {
+        sendJson(res, 200, { commands: [] });
+        return;
+      }
+
+      const raw = await rpc.getSlashCommands(targetCascadeId).catch(() => ({}));
+      let commands = extractSlashCommands(raw).options;
+      if (query) {
+        commands = commands.filter(
+          (c) =>
+            c.name.toLowerCase().includes(query) ||
+            c.title.toLowerCase().includes(query) ||
+            c.description.toLowerCase().includes(query)
+        );
+      }
+      sendJson(res, 200, { commands });
+      return;
+    }
+
     // GET /api/conversations
     if (req.method === 'GET' && url.pathname === '/api/conversations') {
       const includeArchived = url.searchParams.get('includeArchived') === 'true';
@@ -900,12 +949,14 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
+        const availableSlashCommands = await resolveAvailableSlashCommands(rpc, cascadeId, text);
         await rpc.sendUserCascadeMessage(cascadeId, text, {
           model,
           orchestratorExecutorModel,
           deliveryStrategy: requestedStrategy,
           media,
           contextItems,
+          availableSlashCommands,
         });
         const trajectory = await state.refreshTrajectory(cascadeId);
         sendJson(res, 200, { ok: true, seq: state.getStatus().seq, trajectory });
@@ -941,12 +992,19 @@ const server = http.createServer(async (req, res) => {
         const removed = state.removeQueuedMessage(cascadeId, stepIndex);
         if (removed) {
           const textOverride = typeof body.text === 'string' ? body.text.trim() : '';
-          await rpc.sendUserCascadeMessage(cascadeId, textOverride || removed.text, {
+          const outgoingText = textOverride || removed.text;
+          const availableSlashCommands = await resolveAvailableSlashCommands(
+            rpc,
+            cascadeId,
+            outgoingText
+          );
+          await rpc.sendUserCascadeMessage(cascadeId, outgoingText, {
             model: model ?? removed.model,
             orchestratorExecutorModel: removed.orchestratorExecutorModel,
             deliveryStrategy: 'next_invocation',
             media: removed.media,
             contextItems: removed.contextItems,
+            availableSlashCommands,
           });
           const trajectory = await state.refreshTrajectory(cascadeId);
           sendJson(res, 200, { ok: true, seq: state.getStatus().seq, trajectory });
@@ -984,9 +1042,11 @@ const server = http.createServer(async (req, res) => {
 
         await rpc.deleteQueuedUserInputStep(cascadeId, stepIndex);
         if (text) {
+          const availableSlashCommands = await resolveAvailableSlashCommands(rpc, cascadeId, text);
           await rpc.sendUserCascadeMessage(cascadeId, text, {
             model,
             deliveryStrategy: 'next_invocation',
+            availableSlashCommands,
           });
         }
         const trajectory = await state.refreshTrajectory(cascadeId);

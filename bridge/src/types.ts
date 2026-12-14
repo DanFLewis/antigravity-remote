@@ -228,3 +228,20 @@ export interface OrchestratorSettingsState {
   presets: ModelOption[];
   models: ModelOption[];
 }
+
+export interface SlashCommandInfo {
+  name: string;
+  type?: string;
+  modelFacingText?: string;
+  icon?: string;
+  definitionPath?: string;
+  logo?: string;
+}
+
+export interface SlashCommandOption {
+  name: string;
+  title: string;
+  description: string;
+  category: 'system' | 'skill' | 'workflow';
+  icon?: string;
+}

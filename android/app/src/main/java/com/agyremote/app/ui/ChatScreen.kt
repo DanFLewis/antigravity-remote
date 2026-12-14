@@ -93,8 +93,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -108,6 +110,7 @@ import com.agyremote.app.model.OrchestratorSettingsState
 import com.agyremote.app.model.PendingApproval
 import com.agyremote.app.model.PermissionSettingsState
 import com.agyremote.app.model.QueuedMessage
+import com.agyremote.app.model.SlashCommandOption
 import java.time.Duration
 import java.time.Instant
 
@@ -141,6 +144,7 @@ fun ChatScreen(
     selectedModelId: String?,
     permissionSettings: PermissionSettingsState?,
     orchestratorSettings: OrchestratorSettingsState?,
+    slashCommands: List<SlashCommandOption>,
     contextCatalog: ContextCatalog?,
     isLoadingContext: Boolean,
     draftAttachments: List<DraftAttachment>,
@@ -149,6 +153,7 @@ fun ChatScreen(
     errorText: String?,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
+    onRefreshSlashCommands: () -> Unit,
     onDismissError: () -> Unit,
     onSelectModel: (String?) -> Unit,
     onUpdateOrchestratorSettings: (orchestratorModel: String?, orchestratorExecutorModel: String?) -> Unit,
@@ -165,7 +170,8 @@ fun ChatScreen(
     onCancel: () -> Unit
 ) {
     val listState = rememberLazyListState()
-    var draft by remember { mutableStateOf("") }
+    var draft by remember { mutableStateOf(TextFieldValue("")) }
+    var showSlashMenuManual by remember { mutableStateOf(false) }
     var showAttachmentSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
     var showPermissionSheet by remember { mutableStateOf(false) }
@@ -328,7 +334,7 @@ fun ChatScreen(
                         onEdit = { msg ->
                             onDeleteQueued(msg.stepIndex)
                             if (msg.text.isNotBlank()) {
-                                draft = msg.text
+                                draft = TextFieldValue(msg.text, TextRange(msg.text.length))
                             }
                         },
                         onDelete = { msg -> onDeleteQueued(msg.stepIndex) }
@@ -367,6 +373,27 @@ fun ChatScreen(
                     }
                 }
 
+                val activeSlash = remember(draft.text, draft.selection) {
+                    findActiveSlashQuery(draft.text, draft.selection.end)
+                }
+                val filteredSlashCommands = remember(slashCommands, activeSlash, showSlashMenuManual) {
+                    if (activeSlash == null && !showSlashMenuManual) {
+                        emptyList()
+                    } else {
+                        filterSlashCommands(slashCommands, activeSlash?.second.orEmpty())
+                    }
+                }
+                if (filteredSlashCommands.isNotEmpty()) {
+                    SlashCommandMenuPopup(
+                        commands = filteredSlashCommands,
+                        onSelect = { cmd ->
+                            draft = applySlashCommandToDraft(draft, cmd.name, activeSlash?.first)
+                            showSlashMenuManual = false
+                        },
+                        onDismiss = { showSlashMenuManual = false }
+                    )
+                }
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -389,12 +416,12 @@ fun ChatScreen(
                                     .heightIn(min = 24.dp, max = 120.dp),
                                 contentAlignment = Alignment.CenterStart
                             ) {
-                                if (draft.isEmpty()) {
+                                if (draft.text.isEmpty()) {
                                     Text(
                                         text = if (status == "running" || status == "waiting_for_approval") {
                                             "Queue follow-up message..."
                                         } else {
-                                            "Ask Antigravity..."
+                                            "Ask Antigravity... (type / for commands)"
                                         },
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -402,7 +429,12 @@ fun ChatScreen(
                                 }
                                 BasicTextField(
                                     value = draft,
-                                    onValueChange = { draft = it },
+                                    onValueChange = { next ->
+                                        draft = next
+                                        if (findActiveSlashQuery(next.text, next.selection.end) != null) {
+                                            showSlashMenuManual = false
+                                        }
+                                    },
                                     textStyle = MaterialTheme.typography.bodyMedium.copy(
                                         color = MaterialTheme.colorScheme.onSurface
                                     ),
@@ -441,6 +473,39 @@ fun ChatScreen(
                                                 contentDescription = "Attach file or context",
                                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+
+                                    Surface(
+                                        color = if (showSlashMenuManual || activeSlash != null) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                                        },
+                                        shape = CircleShape,
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                val opening = !showSlashMenuManual
+                                                showSlashMenuManual = opening
+                                                if (opening && slashCommands.isEmpty()) {
+                                                    onRefreshSlashCommands()
+                                                }
+                                            }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = "/",
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = if (showSlashMenuManual || activeSlash != null) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
                                             )
                                         }
                                     }
@@ -485,7 +550,7 @@ fun ChatScreen(
 
                                 Spacer(Modifier.width(8.dp))
 
-                                val canSend = (draft.isNotBlank() || draftAttachments.isNotEmpty()) && !isSending
+                                val canSend = (draft.text.isNotBlank() || draftAttachments.isNotEmpty()) && !isSending
                                 Surface(
                                     color = if (canSend) {
                                         MaterialTheme.colorScheme.primary
@@ -497,9 +562,10 @@ fun ChatScreen(
                                         .size(32.dp)
                                         .clip(CircleShape)
                                         .clickable(enabled = canSend) {
-                                            val text = draft.trim()
+                                            val text = draft.text.trim()
                                             if (text.isNotEmpty() || draftAttachments.isNotEmpty()) {
-                                                draft = ""
+                                                draft = TextFieldValue("")
+                                                showSlashMenuManual = false
                                                 onSendMessage(text)
                                             }
                                         }
@@ -2176,4 +2242,149 @@ fun shortPresetLabel(presetId: String?): String = when (presetId) {
     "AGENT_PERMISSION_PRESET_TURBO" -> "Turbo"
     "AGENT_PERMISSION_PRESET_AUTO" -> "Auto"
     else -> "Perms"
+}
+
+private fun findActiveSlashQuery(text: String, cursor: Int): Pair<IntRange, String>? {
+    val safeCursor = cursor.coerceIn(0, text.length)
+    var tokenStart = safeCursor
+    while (tokenStart > 0 && !text[tokenStart - 1].isWhitespace()) {
+        tokenStart--
+    }
+    if (tokenStart >= safeCursor || text[tokenStart] != '/') return null
+    val query = text.substring(tokenStart + 1, safeCursor)
+    if (!query.all { it.isLetterOrDigit() || it == '_' || it == '-' }) return null
+    return (tokenStart until safeCursor) to query
+}
+
+private fun filterSlashCommands(
+    commands: List<SlashCommandOption>,
+    query: String
+): List<SlashCommandOption> {
+    val needle = query.trim().lowercase()
+    if (needle.isEmpty()) return commands
+    val prefixMatches = commands.filter { it.name.lowercase().startsWith(needle) }
+    val otherMatches = commands.filter { cmd ->
+        !cmd.name.lowercase().startsWith(needle) &&
+            (cmd.name.lowercase().contains(needle) ||
+                cmd.description.lowercase().contains(needle))
+    }
+    return prefixMatches + otherMatches
+}
+
+private fun applySlashCommandToDraft(
+    draft: TextFieldValue,
+    commandName: String,
+    activeRange: IntRange?
+): TextFieldValue {
+    val text = draft.text
+    val insertion = "/$commandName "
+    if (activeRange != null) {
+        val updated = text.replaceRange(activeRange.first, activeRange.last + 1, insertion)
+        val newCursor = activeRange.first + insertion.length
+        return TextFieldValue(updated, TextRange(newCursor))
+    }
+    val cursor = draft.selection.end.coerceIn(0, text.length)
+    val needsLeadingSpace = cursor > 0 && !text[cursor - 1].isWhitespace()
+    val fullInsertion = if (needsLeadingSpace) " $insertion" else insertion
+    val updated = text.replaceRange(cursor, cursor, fullInsertion)
+    return TextFieldValue(updated, TextRange(cursor + fullInsertion.length))
+}
+
+@Composable
+private fun SlashCommandMenuPopup(
+    commands: List<SlashCommandOption>,
+    onSelect: (SlashCommandOption) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 4.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 4.dp)
+            ) {
+                Text(
+                    text = "Slash Commands (${commands.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = FontWeight.SemiBold
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(24.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Close slash commands",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 220.dp)
+            ) {
+                items(commands, key = { it.name }) { cmd ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelect(cmd) }
+                            .padding(horizontal = 12.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = "/${cmd.name}",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = when (cmd.category) {
+                                    "system" -> "System"
+                                    "skill" -> "Skill"
+                                    else -> "Workflow"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        if (cmd.description.isNotBlank()) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = cmd.description,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    )
+                }
+            }
+        }
+    }
 }

@@ -314,3 +314,17 @@ data class UsageSummary(
     val models: List<ModelOption> = emptyList(),
     val description: String? = null
 )
+
+@Serializable
+data class SlashCommandOption(
+    val name: String,
+    val title: String = "",
+    val description: String = "",
+    val category: String = "system",
+    val icon: String? = null
+)
+
+@Serializable
+data class SlashCommandsResponse(
+    val commands: List<SlashCommandOption> = emptyList()
+)

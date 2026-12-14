@@ -4,6 +4,7 @@ import path from 'node:path';
 import { ConnectRpcClient, isNotFoundError } from './connectrpc.js';
 import { readLastSelectedAgentModel } from './discovery.js';
 import {
+  extractSlashCommands,
   normalizeTrajectory,
   normalizeTrajectoryList,
   resolveCatalogModel,
@@ -343,11 +344,15 @@ export class BridgeStateManager extends EventEmitter {
 
     this.flushingQueue.add(id);
     try {
+      const availableSlashCommands = next.text.includes('/')
+        ? extractSlashCommands(await this.rpc.getSlashCommands(id).catch(() => ({}))).infos
+        : undefined;
       await this.rpc.sendUserCascadeMessage(id, next.text, {
         model: next.model,
         orchestratorExecutorModel: next.orchestratorExecutorModel,
         media: next.media,
         contextItems: next.contextItems,
+        availableSlashCommands,
       });
       return true;
     } catch (err) {

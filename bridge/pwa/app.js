@@ -58,6 +58,9 @@ const state = {
   contextLoading: false,
   snippetLabel: '',
   snippetContent: '',
+  slashCommands: [],
+  slashMenuOpen: false,
+  slashHighlightIdx: 0,
 };
 
 let ws = null;
@@ -315,13 +318,14 @@ async function bootstrapData() {
   if (!state.token) return;
   connectWebSocket();
   try {
-    const [statusData, convData, permData, modelData, usageData, orchData] = await Promise.allSettled([
+    const [statusData, convData, permData, modelData, usageData, orchData, slashData] = await Promise.allSettled([
       apiFetch('/api/status'),
       apiFetch(`/api/conversations?includeArchived=${state.includeArchived ? 'true' : 'false'}`),
       apiFetch('/api/permissions'),
       apiFetch('/api/models'),
       apiFetch('/api/usage'),
       apiFetch('/api/orchestrator'),
+      apiFetch('/api/slash-commands'),
     ]);
 
     if (statusData.status === 'fulfilled') state.status = statusData.value;
@@ -336,6 +340,9 @@ async function bootstrapData() {
     }
     if (usageData.status === 'fulfilled') state.usageSummary = usageData.value;
     if (orchData.status === 'fulfilled') state.orchestratorState = orchData.value;
+    if (slashData.status === 'fulfilled' && Array.isArray(slashData.value.commands)) {
+      state.slashCommands = slashData.value.commands;
+    }
 
     if (state.activeChatId) {
       await refreshActiveChat(true);
@@ -374,10 +381,25 @@ async function refreshUsageOnly() {
   }
 }
 
+async function refreshSlashCommands(conversationId = state.activeChatId) {
+  try {
+    const qs = conversationId ? `?conversationId=${encodeURIComponent(conversationId)}` : '';
+    const data = await apiFetch(`/api/slash-commands${qs}`);
+    if (Array.isArray(data.commands)) {
+      state.slashCommands = data.commands;
+      renderSlashMenuSlot();
+    }
+  } catch {
+    // Optional helper
+  }
+}
+
 async function openChat(id) {
   state.activeChatId = id;
   state.trajectory = null;
   state.selectedModel = null;
+  state.slashMenuOpen = false;
+  state.slashHighlightIdx = 0;
   state.openGroups.clear();
   state.expandedSteps.clear();
   state.approvalResponse = '';
@@ -386,6 +408,7 @@ async function openChat(id) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: 'watch', conversationId: id }));
   }
+  void refreshSlashCommands(id);
   await refreshActiveChat(true);
 }
 
@@ -448,6 +471,8 @@ async function sendMessage() {
       }
     );
     state.draftText = '';
+    state.slashMenuOpen = false;
+    state.slashHighlightIdx = 0;
     state.pendingMedia = [];
     state.pendingContext = [];
     if (res.trajectory) state.trajectory = res.trajectory;
@@ -802,6 +827,141 @@ function effectiveModelId() {
     );
   }
   return state.defaultModel || null;
+}
+
+function findActiveSlashToken(text, cursor) {
+  const safeCursor = Math.max(0, Math.min(text.length, cursor ?? text.length));
+  let start = safeCursor;
+  while (start > 0 && !/\s/.test(text[start - 1])) {
+    start--;
+  }
+  if (start >= safeCursor || text[start] !== '/') return null;
+  const query = text.slice(start + 1, safeCursor);
+  if (!/^[A-Za-z0-9_-]*$/.test(query)) return null;
+  return { start, end: safeCursor, query };
+}
+
+function getFilteredSlashCommands(query) {
+  const list = Array.isArray(state.slashCommands) ? state.slashCommands : [];
+  const needle = String(query || '').trim().toLowerCase();
+  if (!needle) return list;
+  const prefix = list.filter((c) => c.name.toLowerCase().startsWith(needle));
+  const other = list.filter(
+    (c) =>
+      !c.name.toLowerCase().startsWith(needle) &&
+      (c.name.toLowerCase().includes(needle) ||
+        (c.description || '').toLowerCase().includes(needle))
+  );
+  return [...prefix, ...other];
+}
+
+function getVisibleSlashMenuState() {
+  const input = document.getElementById('composer-input');
+  const text = input ? input.value : state.draftText;
+  const cursor = input ? input.selectionEnd ?? text.length : text.length;
+  const token = findActiveSlashToken(text, cursor);
+  if (!token && !state.slashMenuOpen) {
+    return { token: null, items: [] };
+  }
+  const items = getFilteredSlashCommands(token ? token.query : '');
+  return { token, items };
+}
+
+function renderSlashMenuSlot() {
+  const slot = document.getElementById('slash-menu-slot');
+  if (!slot) return;
+  const { items } = getVisibleSlashMenuState();
+  const slashBtn = document.getElementById('btn-slash');
+  if (slashBtn) {
+    slashBtn.classList.toggle('active', Boolean(state.slashMenuOpen || items.length > 0 && findActiveSlashToken((document.getElementById('composer-input')?.value || state.draftText), document.getElementById('composer-input')?.selectionEnd ?? state.draftText.length)));
+  }
+  if (items.length === 0) {
+    slot.innerHTML = '';
+    return;
+  }
+  if (state.slashHighlightIdx >= items.length) {
+    state.slashHighlightIdx = 0;
+  }
+  slot.innerHTML = `
+    <div class="slash-menu" role="listbox">
+      <div class="slash-menu-header">
+        <span>Slash Commands (${items.length})</span>
+        <button type="button" class="slash-close-btn" id="btn-slash-close" aria-label="Close">&times;</button>
+      </div>
+      ${items
+        .map((c, idx) => {
+          const badge = c.category === 'system' ? 'System' : c.category === 'skill' ? 'Skill' : 'Workflow';
+          return `
+            <button type="button" class="slash-item ${idx === state.slashHighlightIdx ? 'active' : ''}" data-slash-cmd="${escapeHtml(c.name)}">
+              <span class="slash-name">/${escapeHtml(c.name)}</span>
+              <span class="slash-badge">${badge}</span>
+              <span class="slash-desc">${escapeHtml(c.description || '')}</span>
+            </button>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
+
+  document.getElementById('btn-slash-close')?.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    state.slashMenuOpen = false;
+    slot.innerHTML = '';
+  });
+
+  slot.querySelectorAll('[data-slash-cmd]').forEach((btn) => {
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const name = btn.getAttribute('data-slash-cmd');
+      if (name) applySlashCommand(name);
+    });
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      const name = btn.getAttribute('data-slash-cmd');
+      if (name) applySlashCommand(name);
+    });
+  });
+}
+
+function applySlashCommand(cmdName) {
+  const input = document.getElementById('composer-input');
+  const text = input ? input.value : state.draftText;
+  const cursor = input ? input.selectionEnd ?? text.length : text.length;
+  const token = findActiveSlashToken(text, cursor);
+  const insertion = `/${cmdName} `;
+  let nextText = text;
+  let nextCursor = cursor;
+
+  if (token) {
+    nextText = text.slice(0, token.start) + insertion + text.slice(token.end);
+    nextCursor = token.start + insertion.length;
+  } else {
+    const needsSpace = cursor > 0 && !/\s/.test(text[cursor - 1]);
+    const full = needsSpace ? ` ${insertion}` : insertion;
+    nextText = text.slice(0, cursor) + full + text.slice(cursor);
+    nextCursor = cursor + full.length;
+  }
+
+  state.draftText = nextText;
+  state.slashMenuOpen = false;
+  state.slashHighlightIdx = 0;
+
+  if (input) {
+    input.value = nextText;
+    input.focus();
+    input.setSelectionRange(nextCursor, nextCursor);
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(130, input.scrollHeight)}px`;
+  }
+  const sendBtn = document.getElementById('btn-send');
+  if (sendBtn) {
+    sendBtn.disabled =
+      state.sending ||
+      (!nextText.trim() && state.pendingMedia.length === 0 && state.pendingContext.length === 0);
+  }
+  const slot = document.getElementById('slash-menu-slot');
+  if (slot) slot.innerHTML = '';
+  document.getElementById('btn-slash')?.classList.remove('active');
 }
 
 function modelForOutgoingMessage() {
@@ -1194,16 +1354,18 @@ function renderChatView() {
     ${queuedHtml}
 
     <div class="composer-outer">
+      <div id="slash-menu-slot"></div>
       ${attChips ? `<div class="attachment-strip">${attChips}</div>` : ''}
       <div class="composer-box">
         <textarea
           id="composer-input"
           class="composer-input"
           rows="1"
-          placeholder="${isBusy ? 'Queue follow-up message…' : 'Ask Antigravity…'}"
+          placeholder="${isBusy ? 'Queue follow-up message…' : 'Ask Antigravity… (type / for commands)'}"
         >${escapeHtml(state.draftText)}</textarea>
         <div class="composer-toolbar">
           <button type="button" class="composer-plus" data-open-modal="context" title="Add context or file">${ICONS.plus}</button>
+          <button type="button" class="composer-plus slash-trigger ${state.slashMenuOpen ? 'active' : ''}" id="btn-slash" title="Slash commands">/</button>
           <button type="button" class="model-pill" data-open-modal="models" title="Select model">
             ${ICONS.spark}<span class="model-pill-label">${escapeHtml(currentModelLabel())}</span>
           </button>
@@ -1839,6 +2001,8 @@ function bindChatEvents() {
     state.activeChatId = null;
     state.trajectory = null;
     state.selectedModel = null;
+    state.slashMenuOpen = false;
+    state.slashHighlightIdx = 0;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'unwatch' }));
     }
@@ -1932,6 +2096,15 @@ function bindChatEvents() {
     });
   });
 
+  document.getElementById('btn-slash')?.addEventListener('click', () => {
+    state.slashMenuOpen = !state.slashMenuOpen;
+    state.slashHighlightIdx = 0;
+    if (state.slashMenuOpen && (!state.slashCommands || state.slashCommands.length === 0)) {
+      void refreshSlashCommands(state.activeChatId);
+    }
+    renderSlashMenuSlot();
+  });
+
   const input = document.getElementById('composer-input');
   if (input) {
     const autoResize = () => {
@@ -1941,6 +2114,10 @@ function bindChatEvents() {
     autoResize();
     input.addEventListener('input', () => {
       state.draftText = input.value;
+      if (findActiveSlashToken(input.value, input.selectionEnd ?? input.value.length)) {
+        state.slashMenuOpen = false;
+        state.slashHighlightIdx = 0;
+      }
       autoResize();
       const sendBtn = document.getElementById('btn-send');
       if (sendBtn) {
@@ -1950,13 +2127,43 @@ function bindChatEvents() {
             state.pendingMedia.length === 0 &&
             state.pendingContext.length === 0);
       }
+      renderSlashMenuSlot();
     });
     input.addEventListener('keydown', (e) => {
+      const { items } = getVisibleSlashMenuState();
+      if (items.length > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          state.slashHighlightIdx = (state.slashHighlightIdx + 1) % items.length;
+          renderSlashMenuSlot();
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          state.slashHighlightIdx = (state.slashHighlightIdx - 1 + items.length) % items.length;
+          renderSlashMenuSlot();
+          return;
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.shiftKey)) {
+          e.preventDefault();
+          const chosen = items[state.slashHighlightIdx] || items[0];
+          if (chosen) applySlashCommand(chosen.name);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          state.slashMenuOpen = false;
+          const slot = document.getElementById('slash-menu-slot');
+          if (slot) slot.innerHTML = '';
+          return;
+        }
+      }
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         void sendMessage();
       }
     });
+    renderSlashMenuSlot();
   }
 
   document.getElementById('btn-send')?.addEventListener('click', () => {

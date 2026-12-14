@@ -6,6 +6,8 @@ import type {
   NormalizedTrajectory,
   PendingApproval,
   QueuedMessage,
+  SlashCommandInfo,
+  SlashCommandOption,
 } from './types.js';
 
 export function resolveCatalogModel(
@@ -191,10 +193,78 @@ function extractTextFromItems(items: unknown): string {
     .map((item) => {
       const rec = asRecord(item);
       if (!rec) return typeof item === 'string' ? item : '';
+      const subItem = asRecord(rec.item);
+      const slashName = asString(asRecord(asRecord(subItem?.slashCommand)?.info)?.name);
+      if (slashName) {
+        return `/${slashName}`;
+      }
       return asString(rec.text) ?? asString(rec.content) ?? '';
     })
+    .map((s) => s.trim())
     .filter(Boolean)
-    .join('\n');
+    .join(' ');
+}
+
+export function extractSlashCommands(raw: Record<string, unknown>): {
+  options: SlashCommandOption[];
+  infos: SlashCommandInfo[];
+} {
+  const list = Array.isArray(raw.commands) ? raw.commands : [];
+  const seen = new Set<string>();
+  const systemEntries: Array<{ option: SlashCommandOption; info: SlashCommandInfo }> = [];
+  const otherEntries: Array<{ option: SlashCommandOption; info: SlashCommandInfo }> = [];
+
+  for (const rawCmd of list) {
+    const cmd = asRecord(rawCmd);
+    const infoRec = asRecord(cmd?.info);
+    const name = asString(infoRec?.name) ?? asString(cmd?.title);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const rawType = asString(infoRec?.type);
+    const category: SlashCommandOption['category'] =
+      rawType === 'SLASH_COMMAND_TYPE_SYSTEM'
+        ? 'system'
+        : rawType === 'SLASH_COMMAND_TYPE_SKILL'
+          ? 'skill'
+          : 'workflow';
+
+    const info: SlashCommandInfo = {
+      name,
+      ...(rawType ? { type: rawType } : {}),
+      ...(asString(infoRec?.modelFacingText)
+        ? { modelFacingText: asString(infoRec?.modelFacingText) }
+        : {}),
+      ...(asString(infoRec?.icon) ? { icon: asString(infoRec?.icon) } : {}),
+      ...(asString(infoRec?.definitionPath)
+        ? { definitionPath: asString(infoRec?.definitionPath) }
+        : {}),
+      ...(asString(infoRec?.logo) ? { logo: asString(infoRec?.logo) } : {}),
+    };
+
+    const option: SlashCommandOption = {
+      name,
+      title: asString(cmd?.title) ?? name,
+      description: asString(cmd?.description) ?? '',
+      category,
+      ...(info.icon ? { icon: info.icon } : {}),
+    };
+
+    if (category === 'system') {
+      systemEntries.push({ option, info });
+    } else {
+      otherEntries.push({ option, info });
+    }
+  }
+
+  otherEntries.sort((a, b) => a.option.name.localeCompare(b.option.name));
+  const combined = [...systemEntries, ...otherEntries];
+  return {
+    options: combined.map((e) => e.option),
+    infos: combined.map((e) => e.info),
+  };
 }
 
 function extractPendingApproval(step: AnyRecord, index: number): PendingApproval | undefined {

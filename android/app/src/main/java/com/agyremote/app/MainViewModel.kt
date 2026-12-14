@@ -22,6 +22,7 @@ import com.agyremote.app.model.NormalizedTrajectory
 import com.agyremote.app.model.OrchestratorSettingsState
 import com.agyremote.app.model.PairingPayload
 import com.agyremote.app.model.PermissionSettingsState
+import com.agyremote.app.model.SlashCommandOption
 import com.agyremote.app.model.UpdateInfo
 import com.agyremote.app.model.UsageSummary
 import com.agyremote.app.notifications.AgentNotifier
@@ -86,6 +87,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val permissionSettings: StateFlow<PermissionSettingsState?> = bridge.permissionSettings
     val usageSummary: StateFlow<UsageSummary?> = bridge.usageSummary
     val orchestratorSettings: StateFlow<OrchestratorSettingsState?> = bridge.orchestratorSettings
+    val slashCommands: StateFlow<List<SlashCommandOption>> = bridge.slashCommands
 
     init {
         _pairing.value?.let { saved ->
@@ -241,6 +243,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .onFailure { _actionError.value = it.message }
                 _isRefreshing.value = false
             }
+            viewModelScope.launch {
+                runCatching { bridge.fetchSlashCommands(id) }
+            }
         }
     }
 
@@ -303,6 +308,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching { bridge.fetchUsage() }
                 .onFailure { _actionError.value = it.message }
+        }
+    }
+
+    fun refreshSlashCommands(conversationId: String?) {
+        viewModelScope.launch {
+            runCatching { bridge.fetchSlashCommands(conversationId) }
         }
     }
 
