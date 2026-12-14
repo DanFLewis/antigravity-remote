@@ -1,11 +1,36 @@
 import type {
   ConversationStatus,
   ConversationSummary,
+  ModelOption,
   NormalizedStep,
   NormalizedTrajectory,
   PendingApproval,
   QueuedMessage,
 } from './types.js';
+
+export function resolveCatalogModel(
+  catalog: ModelOption[],
+  modelId?: string,
+  modelLabel?: string
+): { id?: string; label?: string } {
+  if (catalog.length === 0) {
+    return { id: modelId, label: modelLabel };
+  }
+  if (modelId) {
+    const byId = catalog.find((m) => m.id === modelId);
+    if (byId) {
+      return { id: byId.id, label: byId.label };
+    }
+  }
+  if (modelLabel) {
+    const target = modelLabel.trim().toLowerCase();
+    const byLabel = catalog.find((m) => m.label.trim().toLowerCase() === target);
+    if (byLabel) {
+      return { id: byLabel.id, label: byLabel.label };
+    }
+  }
+  return { id: modelId, label: modelLabel };
+}
 
 type AnyRecord = Record<string, unknown>;
 
@@ -580,19 +605,61 @@ export function normalizeTrajectory(
 
   const status = mapStatus(raw.status ?? trajectory.status ?? fallbackSummary?.status, Boolean(pendingApproval));
 
-  let activeModel: string | undefined;
-  let activeModelLabel: string | undefined;
+  let genModel: string | undefined;
+  let genModelLabel: string | undefined;
+  let lastGenStepIndex = -1;
   const genMeta = Array.isArray(trajectory.generatorMetadata)
     ? trajectory.generatorMetadata
     : [];
   for (let i = genMeta.length - 1; i >= 0; i--) {
-    const chatModel = asRecord(asRecord(genMeta[i])?.chatModel);
+    const metaRec = asRecord(genMeta[i]);
+    const chatModel = asRecord(metaRec?.chatModel);
     if (!chatModel) continue;
     const customMeta = asRecord(chatModel.customMetadata);
-    activeModel = asString(customMeta?.model_enum) ?? asString(chatModel.responseModel);
-    activeModelLabel = asString(chatModel.modelDisplayName);
-    if (activeModel || activeModelLabel) break;
+    genModel =
+      asString(chatModel.model) ??
+      asString(customMeta?.model_enum) ??
+      asString(chatModel.responseModel);
+    genModelLabel = asString(chatModel.modelDisplayName);
+    if (Array.isArray(metaRec?.stepIndices)) {
+      for (const sIdx of metaRec.stepIndices) {
+        if (typeof sIdx === 'number' && sIdx > lastGenStepIndex) {
+          lastGenStepIndex = sIdx;
+        }
+      }
+    }
+    if (genModel || genModelLabel) break;
   }
+
+  let userRequestedModel: string | undefined;
+  let lastUserStepIndex = -1;
+  for (let i = rawSteps.length - 1; i >= 0; i--) {
+    const s = asRecord(rawSteps[i]);
+    if (!s || String(s.type ?? '').toUpperCase() !== 'CORTEX_STEP_TYPE_USER_INPUT') continue;
+    const userInput = asRecord(s.userInput);
+    const plannerCfg = asRecord(asRecord(userInput?.lastUserConfig)?.plannerConfig);
+    const reqModelObj = asRecord(plannerCfg?.requestedModel);
+    const planModelObj = asRecord(plannerCfg?.planModel);
+    const candidate =
+      asString(reqModelObj?.model) ??
+      asString(plannerCfg?.requestedModel) ??
+      asString(planModelObj?.model) ??
+      asString(plannerCfg?.planModel);
+    if (candidate) {
+      userRequestedModel = candidate;
+      lastUserStepIndex = i;
+      break;
+    }
+  }
+
+  const activeModel =
+    lastUserStepIndex > lastGenStepIndex && userRequestedModel
+      ? userRequestedModel
+      : genModel ?? userRequestedModel;
+  const activeModelLabel =
+    lastUserStepIndex > lastGenStepIndex && userRequestedModel && userRequestedModel !== genModel
+      ? undefined
+      : genModelLabel;
 
   return {
     id: cascadeId,

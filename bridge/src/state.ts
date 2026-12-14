@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { ConnectRpcClient, isNotFoundError } from './connectrpc.js';
-import { normalizeTrajectory, normalizeTrajectoryList } from './normalizer.js';
+import { normalizeTrajectory, normalizeTrajectoryList, resolveCatalogModel } from './normalizer.js';
 import type {
   BridgeEvent,
   BridgeStatus,
@@ -10,6 +10,7 @@ import type {
   ConversationStatus,
   ConversationSummary,
   MediaAttachment,
+  ModelOption,
   NormalizedTrajectory,
   QueuedMessage,
 } from './types.js';
@@ -49,6 +50,7 @@ export class BridgeStateManager extends EventEmitter {
   private previousApprovalKeys = new Map<string, string>();
   private queuedByConversation = new Map<string, StoredQueuedMessage[]>();
   private flushingQueue = new Set<string>();
+  private catalogModels: ModelOption[] = [];
   private nextQueueSeq = 1;
   private lastEmittedStatusKey = '';
   private pollTimer: NodeJS.Timeout | null = null;
@@ -68,6 +70,64 @@ export class BridgeStateManager extends EventEmitter {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+  }
+
+  setModelCatalog(models: ModelOption[]): void {
+    this.catalogModels = models;
+    for (const [cid, traj] of this.trajectories) {
+      this.trajectories.set(cid, this.resolveTrajectoryModel(traj));
+    }
+  }
+
+  private resolveTrajectoryModel(trajectory: NormalizedTrajectory): NormalizedTrajectory {
+    if (this.catalogModels.length === 0) return trajectory;
+    const resolved = resolveCatalogModel(
+      this.catalogModels,
+      trajectory.activeModel,
+      trajectory.activeModelLabel
+    );
+    if (resolved.id === trajectory.activeModel && resolved.label === trajectory.activeModelLabel) {
+      return trajectory;
+    }
+    return {
+      ...trajectory,
+      activeModel: resolved.id,
+      activeModelLabel: resolved.label,
+    };
+  }
+
+  async getPreferredDesktopModel(catalogModels: ModelOption[]): Promise<string | undefined> {
+    if (catalogModels.length > 0) {
+      this.catalogModels = catalogModels;
+    }
+    const activeCatalog = this.catalogModels;
+    if (this.conversations.length === 0) {
+      await this.refreshConversations(false).catch(() => undefined);
+    }
+
+    const recent = [...this.conversations]
+      .filter((c) => !c.archived)
+      .sort(
+        (a, b) =>
+          (Date.parse(b.updatedAt ?? '') || 0) - (Date.parse(a.updatedAt ?? '') || 0)
+      );
+
+    let fetchedCount = 0;
+    for (const conv of recent.slice(0, 5)) {
+      let traj = this.trajectories.get(conv.id);
+      if (!traj && fetchedCount < 2) {
+        fetchedCount++;
+        traj = await this.refreshTrajectory(conv.id).catch(() => undefined);
+      }
+      if (!traj) continue;
+      const resolved = resolveCatalogModel(activeCatalog, traj.activeModel, traj.activeModelLabel);
+      if (resolved.id) {
+        if (activeCatalog.length === 0 || activeCatalog.some((m) => m.id === resolved.id)) {
+          return resolved.id;
+        }
+      }
+    }
+    return undefined;
   }
 
   watchConversation(id: string, refreshNow = true): void {
@@ -305,7 +365,9 @@ export class BridgeStateManager extends EventEmitter {
   async refreshTrajectory(id: string): Promise<NormalizedTrajectory> {
     let raw = await this.rpc.getCascadeTrajectory(id);
     let summary = this.conversations.find((c) => c.id === id);
-    let normalized = this.mergeQueuedMessages(normalizeTrajectory(id, raw, summary));
+    let normalized = this.resolveTrajectoryModel(
+      this.mergeQueuedMessages(normalizeTrajectory(id, raw, summary))
+    );
 
     if (
       normalized.status === 'idle' &&
@@ -316,7 +378,9 @@ export class BridgeStateManager extends EventEmitter {
       if (dispatched) {
         raw = await this.rpc.getCascadeTrajectory(id);
         summary = this.conversations.find((c) => c.id === id);
-        normalized = this.mergeQueuedMessages(normalizeTrajectory(id, raw, summary));
+        normalized = this.resolveTrajectoryModel(
+          this.mergeQueuedMessages(normalizeTrajectory(id, raw, summary))
+        );
       }
     }
 
