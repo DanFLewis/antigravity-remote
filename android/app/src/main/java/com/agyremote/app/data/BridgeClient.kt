@@ -17,6 +17,7 @@ import com.agyremote.app.model.PermissionSettingsState
 import com.agyremote.app.model.SendMessageRequest
 import com.agyremote.app.model.TrajectoryResponse
 import com.agyremote.app.model.UpdatePermissionRequest
+import com.agyremote.app.model.UsageSummary
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -106,6 +107,9 @@ class BridgeClient(private val scope: CoroutineScope) {
 
     private val _permissionSettings = MutableStateFlow<PermissionSettingsState?>(null)
     val permissionSettings: StateFlow<PermissionSettingsState?> = _permissionSettings.asStateFlow()
+
+    private val _usageSummary = MutableStateFlow<UsageSummary?>(null)
+    val usageSummary: StateFlow<UsageSummary?> = _usageSummary.asStateFlow()
 
     fun configure(newPairing: PairingPayload) {
         val changed = pairing != newPairing
@@ -289,6 +293,7 @@ class BridgeClient(private val scope: CoroutineScope) {
         runCatching { fetchConversations() }
         runCatching { fetchModels() }
         runCatching { fetchPermissions() }
+        runCatching { fetchUsage() }
         activeWatchedId?.let { id ->
             runCatching { fetchTrajectory(id) }
         }
@@ -300,6 +305,14 @@ class BridgeClient(private val scope: CoroutineScope) {
         return json.decodeFromString<ModelsResponse>(body).also {
             _models.value = it.models
             _defaultModel.value = it.defaultModel
+        }
+    }
+
+    suspend fun fetchUsage(): UsageSummary {
+        val cfg = requirePairing()
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/usage")
+        return json.decodeFromString<UsageSummary>(body).also {
+            _usageSummary.value = it
         }
     }
 

@@ -171,3 +171,35 @@ export interface ContextCatalog {
   workflows: ContextCatalogEntry[];
   conversations: ContextCatalogEntry[];
 }
+
+export interface QuotaBucket {
+  id: string;
+  displayName: string;
+  description?: string;
+  window: string;
+  remainingFraction: number;
+  resetTime?: string;
+}
+
+export interface QuotaGroup {
+  displayName: string;
+  description?: string;
+  buckets: QuotaBucket[];
+}
+
+export interface UsageCredits {
+  planName?: string;
+  availablePromptCredits?: number;
+  monthlyPromptCredits?: number;
+  availableFlowCredits?: number;
+  monthlyFlowCredits?: number;
+}
+
+export interface UsageSummary {
+  fetchedAt: string;
+  planName?: string;
+  credits?: UsageCredits;
+  groups: QuotaGroup[];
+  models: ModelOption[];
+  description?: string;
+}

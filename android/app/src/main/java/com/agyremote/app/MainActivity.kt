@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
                 val defaultModel by viewModel.defaultModel.collectAsState()
                 val selectedModelId by viewModel.selectedModelId.collectAsState()
                 val permissionSettings by viewModel.permissionSettings.collectAsState()
+                val usageSummary by viewModel.usageSummary.collectAsState()
                 val contextCatalog by viewModel.contextCatalog.collectAsState()
                 val isLoadingContext by viewModel.isLoadingContext.collectAsState()
                 val draftAttachments by viewModel.draftAttachments.collectAsState()
@@ -71,6 +72,7 @@ class MainActivity : ComponentActivity() {
                         conversations = conversations,
                         showArchived = showArchived,
                         permissionSettings = permissionSettings,
+                        usageSummary = usageSummary,
                         updateState = updateState,
                         isRefreshing = isRefreshing,
                         errorText = combinedError,
@@ -78,6 +80,7 @@ class MainActivity : ComponentActivity() {
                         onCreateConversation = { viewModel.createNewConversation() },
                         onToggleShowArchived = { viewModel.toggleShowArchived() },
                         onChangePermissionPreset = { preset -> viewModel.updatePermissionPreset(preset) },
+                        onRefreshUsage = { viewModel.refreshUsage() },
                         onRefresh = { viewModel.refreshNow() },
                         onRediscover = { viewModel.rediscoverLanguageServer() },
                         onCheckUpdate = { viewModel.checkForAppUpdate(syncFromGitHub = true) },
