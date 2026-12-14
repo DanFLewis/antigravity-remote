@@ -123,7 +123,9 @@ export class ConnectRpcClient {
   }
 
   startCascade(workspaceUri?: string): Promise<Record<string, unknown>> {
-    const payload: Record<string, unknown> = {};
+    const payload: Record<string, unknown> = {
+      source: 'CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE',
+    };
     if (workspaceUri) {
       payload.workspaceUris = [workspaceUri];
     }
