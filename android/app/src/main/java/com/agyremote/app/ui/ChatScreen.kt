@@ -203,13 +203,20 @@ fun ChatScreen(
         ?: "Model"
 
     val activePresetLabel = shortPresetLabel(permissionSettings?.globalPreset)
+    val chatKey = trajectory?.id ?: fallbackTitle
+    var didInitialScroll by remember(chatKey) { mutableStateOf(false) }
 
-    LaunchedEffect(timeline.size) {
+    LaunchedEffect(chatKey, timeline.size) {
         if (timeline.isNotEmpty()) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            val nearBottom = !listState.canScrollForward || lastVisible >= (timeline.lastIndex - 2)
-            if (nearBottom) {
-                listState.animateScrollToItem(timeline.lastIndex)
+            if (!didInitialScroll) {
+                didInitialScroll = true
+                listState.scrollToItem(timeline.lastIndex)
+            } else {
+                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                val nearBottom = !listState.canScrollForward || lastVisible >= (timeline.lastIndex - 2)
+                if (nearBottom) {
+                    listState.animateScrollToItem(timeline.lastIndex)
+                }
             }
         }
     }
