@@ -129,10 +129,26 @@ class BridgeClient(private val scope: CoroutineScope) {
         val changed = pairing != newPairing
         pairing = newPairing
         if (changed) {
-            lastSeq = 0
             disconnectSocket()
+            clearHostState()
             connectSocket()
         }
+    }
+
+    fun clearHostState() {
+        lastSeq = 0
+        reconnectAttempt = 0
+        activeWatchedId = null
+        clearDisconnectBanner()
+        _bridgeStatus.value = null
+        _conversations.value = emptyList()
+        _trajectories.value = emptyMap()
+        _models.value = emptyList()
+        _defaultModel.value = null
+        _permissionSettings.value = null
+        _usageSummary.value = null
+        _orchestratorSettings.value = null
+        _slashCommands.value = emptyList()
     }
 
     fun disconnectSocket() {

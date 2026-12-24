@@ -23,9 +23,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DataUsage
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -66,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import com.agyremote.app.data.SocketConnectionState
 import com.agyremote.app.model.BridgeStatus
 import com.agyremote.app.model.ConversationSummary
+import com.agyremote.app.model.PairingPayload
 import com.agyremote.app.model.PermissionSettingsState
 import com.agyremote.app.model.QuotaBucket
 import com.agyremote.app.model.UpdateInfo
@@ -79,6 +84,8 @@ import kotlin.math.roundToInt
 @Composable
 fun ConversationListScreen(
     hostName: String,
+    activeHostUrl: String,
+    savedHosts: List<PairingPayload>,
     socketState: SocketConnectionState,
     bridgeStatus: BridgeStatus?,
     conversations: List<ConversationSummary>,
@@ -100,10 +107,15 @@ fun ConversationListScreen(
     onRetryInstallUpdate: () -> Unit,
     onDismissUpdate: () -> Unit,
     onDismissError: () -> Unit,
+    onSwitchHost: (PairingPayload) -> Unit,
+    onAddHost: () -> Unit,
+    onRemoveHost: (String) -> Unit,
     onUnpair: () -> Unit
 ) {
     var showPermissionSheet by remember { mutableStateOf(false) }
     var showUsageSheet by remember { mutableStateOf(false) }
+    var showHostSheet by remember { mutableStateOf(false) }
+    var hostPendingDelete by remember { mutableStateOf<PairingPayload?>(null) }
     var showUnpairConfirm by remember { mutableStateOf(false) }
     val archivedCount = conversations.count { it.archived }
     val visibleConversations = if (showArchived) {
@@ -120,14 +132,43 @@ fun ConversationListScreen(
                         containerColor = MaterialTheme.colorScheme.background
                     ),
                     title = {
-                        Column {
-                            Text(
-                                text = hostName,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                        Column(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showHostSheet = true }
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = hostName,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Spacer(Modifier.width(2.dp))
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "Switch host",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                if (savedHosts.size > 1) {
+                                    Spacer(Modifier.width(4.dp))
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        shape = RoundedCornerShape(999.dp)
+                                    ) {
+                                        Text(
+                                            text = savedHosts.size.toString(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
                             val subtitle = when {
                                 socketState != SocketConnectionState.CONNECTED -> "Bridge: ${socketState.name.lowercase()}"
                                 bridgeStatus?.connected == true ->
@@ -136,6 +177,8 @@ fun ConversationListScreen(
                             }
                             Text(
                                 text = subtitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (bridgeStatus?.connected == true && socketState == SocketConnectionState.CONNECTED) {
                                     MaterialTheme.colorScheme.secondary
@@ -336,13 +379,69 @@ fun ConversationListScreen(
         )
     }
 
+    if (showHostSheet) {
+        HostPickerSheet(
+            hosts = savedHosts,
+            activeHostUrl = activeHostUrl,
+            onSelectHost = { host ->
+                showHostSheet = false
+                onSwitchHost(host)
+            },
+            onRequestDelete = { host ->
+                hostPendingDelete = host
+            },
+            onAddHost = {
+                showHostSheet = false
+                onAddHost()
+            },
+            onDismiss = { showHostSheet = false }
+        )
+    }
+
+    hostPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { hostPendingDelete = null },
+            title = { Text("Remove ${target.hostName}?") },
+            text = {
+                Text("This removes ${target.url} from your saved hosts. You can add it back anytime by scanning or importing its QR code.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val url = target.url
+                        hostPendingDelete = null
+                        if (savedHosts.size <= 1) {
+                            showHostSheet = false
+                        }
+                        onRemoveHost(url)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Remove")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { hostPendingDelete = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     if (showUnpairConfirm) {
         AlertDialog(
             onDismissRequest = { showUnpairConfirm = false },
-            title = { Text("Disconnect from bridge?") },
+            title = { Text("Disconnect from $hostName?") },
             text = {
                 Text(
-                    "This will unpair from $hostName. You will need to scan the pairing QR code or re-enter your token to reconnect."
+                    if (savedHosts.size > 1) {
+                        "This will unpair from $hostName and switch to another saved host."
+                    } else {
+                        "This will unpair from $hostName. You will need to scan or import the pairing QR code to reconnect."
+                    }
                 )
             },
             confirmButton = {
@@ -365,6 +464,135 @@ fun ConversationListScreen(
                 }
             }
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HostPickerSheet(
+    hosts: List<PairingPayload>,
+    activeHostUrl: String,
+    onSelectHost: (PairingPayload) -> Unit,
+    onRequestDelete: (PairingPayload) -> Unit,
+    onAddHost: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Text(
+                text = "Switch Host",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Switch between Antigravity bridges on your Tailscale network.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(14.dp))
+
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp)
+            ) {
+                items(hosts, key = { it.url }) { host ->
+                    val isActive = host.url.equals(activeHostUrl, ignoreCase = true)
+                    Surface(
+                        color = if (isActive) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isActive) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelectHost(host) }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isActive) Icons.Default.CheckCircle else Icons.Default.Computer,
+                                contentDescription = null,
+                                tint = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = host.hostName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (isActive) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primary,
+                                            shape = RoundedCornerShape(999.dp)
+                                        ) {
+                                            Text(
+                                                text = "Active",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = host.url,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(onClick = { onRequestDelete(host) }) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "Remove ${host.hostName}",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Button(
+                onClick = onAddHost,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Add Host (Scan or Import QR)")
+            }
+        }
     }
 }
 

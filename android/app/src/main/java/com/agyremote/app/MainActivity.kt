@@ -38,6 +38,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             AntigravityRemoteTheme {
                 val pairing by viewModel.pairing.collectAsState()
+                val savedHosts by viewModel.savedHosts.collectAsState()
+                val isAddingHost by viewModel.isAddingHost.collectAsState()
                 val selectedId by viewModel.selectedConversationId.collectAsState()
                 val socketState by viewModel.socketState.collectAsState()
                 val bridgeStatus by viewModel.bridgeStatus.collectAsState()
@@ -64,13 +66,20 @@ class MainActivity : ComponentActivity() {
 
                 val combinedError = actionError ?: connectionError
 
-                if (pairing == null) {
+                if (pairing == null || isAddingHost) {
+                    BackHandler(enabled = pairing != null && isAddingHost) {
+                        viewModel.cancelAddHost()
+                    }
                     PairingScreen(
+                        isAddingHost = pairing != null,
+                        onCancel = if (pairing != null) ({ viewModel.cancelAddHost() }) else null,
                         onConnect = { candidate -> viewModel.testAndSavePairing(candidate) }
                     )
                 } else if (selectedId == null) {
                     ConversationListScreen(
                         hostName = pairing!!.hostName,
+                        activeHostUrl = pairing!!.url,
+                        savedHosts = savedHosts,
                         socketState = socketState,
                         bridgeStatus = bridgeStatus,
                         conversations = conversations,
@@ -92,6 +101,9 @@ class MainActivity : ComponentActivity() {
                         onRetryInstallUpdate = { viewModel.retryInstallDownloadedApk() },
                         onDismissUpdate = { viewModel.dismissUpdateBanner() },
                         onDismissError = { viewModel.clearError() },
+                        onSwitchHost = { host -> viewModel.switchHost(host) },
+                        onAddHost = { viewModel.startAddHost() },
+                        onRemoveHost = { url -> viewModel.removeHost(url) },
                         onUnpair = { viewModel.unpair() }
                     )
                 } else {
