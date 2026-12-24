@@ -151,10 +151,9 @@ object PairingQrHelper {
         val source = RGBLuminanceSource(width, height, pixels)
         val inverted = source.invert()
 
-        val hints = mapOf(
+        val hints: Map<DecodeHintType, Any> = mapOf(
             DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-            DecodeHintType.TRY_HARDER to true,
-            DecodeHintType.ALSO_INVERTED to true
+            DecodeHintType.TRY_HARDER to true
         )
 
         val reader = MultiFormatReader().apply { setHints(hints) }
