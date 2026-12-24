@@ -62,7 +62,7 @@ export class BridgeStateManager extends EventEmitter {
   private subagentsByParent = new Map<string, SubagentRunSummary[]>();
   private subagentById = new Map<string, SubagentRunSummary>();
   private catalogModels: ModelOption[] = [];
-  private nextQueueSeq = 1;
+  private nextQueueSeq = 1_000_000;
   private lastEmittedStatusKey = '';
   private pollTimer: NodeJS.Timeout | null = null;
   private polling = false;
