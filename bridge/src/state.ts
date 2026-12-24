@@ -5,6 +5,7 @@ import { ConnectRpcClient, isNotFoundError } from './connectrpc.js';
 import { readLastSelectedAgentModel } from './discovery.js';
 import {
   extractSlashCommands,
+  extractSubagentSummaries,
   normalizeTrajectory,
   normalizeTrajectoryList,
   resolveCatalogModel,
@@ -20,6 +21,7 @@ import type {
   ModelOption,
   NormalizedTrajectory,
   QueuedMessage,
+  SubagentRunSummary,
 } from './types.js';
 
 export interface QueuedMessageInput {
@@ -57,6 +59,8 @@ export class BridgeStateManager extends EventEmitter {
   private previousApprovalKeys = new Map<string, string>();
   private queuedByConversation = new Map<string, StoredQueuedMessage[]>();
   private flushingQueue = new Set<string>();
+  private subagentsByParent = new Map<string, SubagentRunSummary[]>();
+  private subagentById = new Map<string, SubagentRunSummary>();
   private catalogModels: ModelOption[] = [];
   private nextQueueSeq = 1;
   private lastEmittedStatusKey = '';
@@ -224,6 +228,71 @@ export class BridgeStateManager extends EventEmitter {
     return includeArchived
       ? this.conversations
       : this.conversations.filter((c) => !c.archived);
+  }
+
+  getSubagentsForParent(parentId: string): SubagentRunSummary[] {
+    return this.subagentsByParent.get(parentId) ?? [];
+  }
+
+  getAllWorkspaceRoots(): string[] {
+    const roots = new Set<string>();
+    for (const c of this.conversations) {
+      if (c.workspace) {
+        roots.add(c.workspace);
+      }
+    }
+    return Array.from(roots);
+  }
+
+  private enrichTrajectoryWithSubagents(trajectory: NormalizedTrajectory): NormalizedTrajectory {
+    const selfSub = this.subagentById.get(trajectory.id);
+    const liveChildren = this.subagentsByParent.get(trajectory.id) ?? [];
+    const inlineChildren = trajectory.subagents ?? [];
+
+    const mergedMap = new Map<string, SubagentRunSummary>();
+    for (const child of inlineChildren) {
+      mergedMap.set(child.id, { ...child });
+    }
+    for (const live of liveChildren) {
+      const existing = mergedMap.get(live.id);
+      mergedMap.set(live.id, {
+        ...live,
+        prompt: existing?.prompt ?? live.prompt,
+        role: live.role || existing?.role || 'Subagent',
+        typeName: live.typeName || existing?.typeName || 'subagent',
+      });
+    }
+    const mergedSubagents = Array.from(mergedMap.values()).sort((a, b) =>
+      (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')
+    );
+
+    const enrichedSteps = trajectory.steps.map((step) => {
+      if (step.kind !== 'subagent' || !step.subagentId) return step;
+      const live = mergedMap.get(step.subagentId) ?? this.subagentById.get(step.subagentId);
+      if (!live) return step;
+      return {
+        ...step,
+        subagentStatus: live.status,
+        subagentStepCount: live.stepCount,
+        subagentRole: step.subagentRole ?? live.role,
+        subagentType: step.subagentType ?? live.typeName,
+      };
+    });
+
+    const title =
+      selfSub && /^Chat [0-9a-f]{8}$/i.test(trajectory.title)
+        ? `${selfSub.role} (${selfSub.typeName})`
+        : trajectory.title;
+
+    return {
+      ...trajectory,
+      title,
+      parentConversationId: trajectory.parentConversationId ?? selfSub?.parentId,
+      subagentRole: trajectory.subagentRole ?? selfSub?.role,
+      subagentType: trajectory.subagentType ?? selfSub?.typeName,
+      ...(mergedSubagents.length > 0 ? { subagents: mergedSubagents } : {}),
+      steps: enrichedSteps,
+    };
   }
 
   getCachedTrajectory(id: string): NormalizedTrajectory | undefined {
@@ -395,6 +464,20 @@ export class BridgeStateManager extends EventEmitter {
   async refreshConversations(includeArchived = false): Promise<ConversationSummary[]> {
     const raw = await this.rpc.getAllCascadeTrajectories();
     const list = normalizeTrajectoryList(raw);
+    const subagents = extractSubagentSummaries(raw);
+    const nextByParent = new Map<string, SubagentRunSummary[]>();
+    const nextById = new Map<string, SubagentRunSummary>();
+    for (const sub of subagents) {
+      nextById.set(sub.id, sub);
+      if (sub.parentId) {
+        const arr = nextByParent.get(sub.parentId) ?? [];
+        arr.push(sub);
+        nextByParent.set(sub.parentId, arr);
+      }
+    }
+    this.subagentsByParent = nextByParent;
+    this.subagentById = nextById;
+
     const hash = JSON.stringify(list);
     if (hash !== this.conversationsHash) {
       this.conversationsHash = hash;
@@ -410,8 +493,10 @@ export class BridgeStateManager extends EventEmitter {
   async refreshTrajectory(id: string): Promise<NormalizedTrajectory> {
     let raw = await this.rpc.getCascadeTrajectory(id);
     let summary = this.conversations.find((c) => c.id === id);
-    let normalized = this.resolveTrajectoryModel(
-      this.mergeQueuedMessages(normalizeTrajectory(id, raw, summary))
+    let normalized = this.enrichTrajectoryWithSubagents(
+      this.resolveTrajectoryModel(
+        this.mergeQueuedMessages(normalizeTrajectory(id, raw, summary))
+      )
     );
 
     if (
@@ -423,8 +508,10 @@ export class BridgeStateManager extends EventEmitter {
       if (dispatched) {
         raw = await this.rpc.getCascadeTrajectory(id);
         summary = this.conversations.find((c) => c.id === id);
-        normalized = this.resolveTrajectoryModel(
-          this.mergeQueuedMessages(normalizeTrajectory(id, raw, summary))
+        normalized = this.enrichTrajectoryWithSubagents(
+          this.resolveTrajectoryModel(
+            this.mergeQueuedMessages(normalizeTrajectory(id, raw, summary))
+          )
         );
       }
     }
@@ -483,13 +570,22 @@ export class BridgeStateManager extends EventEmitter {
   }
 
   private hasActiveSessions(): boolean {
-    return (
+    if (
       this.watchedIds.size > 0 ||
       this.queuedByConversation.size > 0 ||
       this.conversations.some(
         (c) => !c.archived && (c.status === 'running' || c.status === 'waiting_for_approval')
       )
-    );
+    ) {
+      return true;
+    }
+    for (const watchedId of this.watchedIds) {
+      const children = this.subagentsByParent.get(watchedId) ?? [];
+      if (children.some((s) => s.status === 'running' || s.status === 'waiting_for_approval')) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private scheduleNextPoll(): void {

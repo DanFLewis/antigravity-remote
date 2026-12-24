@@ -1,11 +1,14 @@
 package com.agyremote.app.ui
 
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -30,6 +33,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -93,6 +97,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -100,9 +105,11 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agyremote.app.FileViewerUiState
 import com.agyremote.app.model.ContextCatalog
 import com.agyremote.app.model.ContextCatalogEntry
 import com.agyremote.app.model.DraftAttachment
+import com.agyremote.app.model.FileContentResponse
 import com.agyremote.app.model.ModelOption
 import com.agyremote.app.model.NormalizedStep
 import com.agyremote.app.model.NormalizedTrajectory
@@ -110,7 +117,9 @@ import com.agyremote.app.model.OrchestratorSettingsState
 import com.agyremote.app.model.PendingApproval
 import com.agyremote.app.model.PermissionSettingsState
 import com.agyremote.app.model.QueuedMessage
+import com.agyremote.app.model.ReferencedFile
 import com.agyremote.app.model.SlashCommandOption
+import com.agyremote.app.model.SubagentRunSummary
 import java.time.Duration
 import java.time.Instant
 
@@ -139,6 +148,8 @@ private sealed interface SubGroupItem {
 fun ChatScreen(
     trajectory: NormalizedTrajectory?,
     fallbackTitle: String,
+    parentConversationTitle: String?,
+    fileViewerState: FileViewerUiState,
     models: List<ModelOption>,
     defaultModelId: String?,
     selectedModelId: String?,
@@ -154,6 +165,10 @@ fun ChatScreen(
     onBack: () -> Unit,
     onRefresh: () -> Unit,
     onRefreshSlashCommands: () -> Unit,
+    onOpenSubagent: (String) -> Unit,
+    onOpenFile: (path: String, startLine: Int?, endLine: Int?) -> Unit,
+    onLoadMoreFile: (path: String, startLine: Int?, endLine: Int?) -> Unit,
+    onCloseFileViewer: () -> Unit,
     onDismissError: () -> Unit,
     onSelectModel: (String?) -> Unit,
     onUpdateOrchestratorSettings: (orchestratorModel: String?, orchestratorExecutorModel: String?) -> Unit,
@@ -175,9 +190,14 @@ fun ChatScreen(
     var showAttachmentSheet by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
     var showPermissionSheet by remember { mutableStateOf(false) }
+    var showSubagentsSheet by remember { mutableStateOf(false) }
+    var showFilesSheet by remember { mutableStateOf(false) }
     val expandedKeys = remember(trajectory?.id) { mutableStateMapOf<String, Boolean>() }
 
     val steps = trajectory?.steps.orEmpty()
+    val subagents = trajectory?.subagents.orEmpty()
+    val referencedFiles = trajectory?.referencedFiles.orEmpty()
+    val runningSubagentCount = subagents.count { it.status == "running" || it.status == "waiting_for_approval" }
     val queuedMessages = trajectory?.queuedMessages.orEmpty()
     val status = trajectory?.status ?: "idle"
     val pendingApproval = trajectory?.pendingApproval
@@ -260,6 +280,73 @@ fun ChatScreen(
                         }
                     },
                     actions = {
+                        if (subagents.isNotEmpty()) {
+                            Surface(
+                                color = if (runningSubagentCount > 0) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .padding(end = 4.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { showSubagentsSheet = true }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                ) {
+                                    if (runningSubagentCount > 0) {
+                                        StatusDot(status = "running")
+                                        Spacer(Modifier.width(4.dp))
+                                    } else {
+                                        Icon(
+                                            Icons.Default.AutoAwesome,
+                                            contentDescription = "Subagents",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(Modifier.width(3.dp))
+                                    }
+                                    Text(
+                                        text = "${subagents.size}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                        if (referencedFiles.isNotEmpty()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .padding(end = 4.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { showFilesSheet = true }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Description,
+                                        contentDescription = "Referenced files",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                    Text(
+                                        text = "${referencedFiles.size}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
                         if (permissionSettings != null) {
                             Surface(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -605,6 +692,52 @@ fun ChatScreen(
                 .padding(padding)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
+                if (parentConversationTitle != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Subagent" +
+                                    (trajectory?.subagentRole?.let { " • $it" } ?: "") +
+                                    (trajectory?.subagentType?.let { " ($it)" } ?: ""),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = onBack,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(26.dp)
+                            ) {
+                                Text(
+                                    text = "← $parentConversationTitle",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+
                 if (!errorText.isNullOrBlank()) {
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -662,11 +795,15 @@ fun ChatScreen(
                                 is ChatTimelineItem.SingleStep -> StepCard(
                                     step = item.step,
                                     expandedKeys = expandedKeys,
-                                    parentGroupKey = null
+                                    parentGroupKey = null,
+                                    onOpenSubagent = onOpenSubagent,
+                                    onOpenFile = onOpenFile
                                 )
                                 is ChatTimelineItem.ActivityGroup -> WorkedActivityGroup(
                                     group = item,
-                                    expandedKeys = expandedKeys
+                                    expandedKeys = expandedKeys,
+                                    onOpenSubagent = onOpenSubagent,
+                                    onOpenFile = onOpenFile
                                 )
                             }
                         }
@@ -723,6 +860,38 @@ fun ChatScreen(
             onDismiss = { showPermissionSheet = false }
         )
     }
+
+    if (showSubagentsSheet) {
+        SubagentsSheet(
+            subagents = subagents,
+            onSelectSubagent = { subId ->
+                showSubagentsSheet = false
+                onOpenSubagent(subId)
+            },
+            onDismiss = { showSubagentsSheet = false }
+        )
+    }
+
+    if (showFilesSheet) {
+        ReferencedFilesSheet(
+            files = referencedFiles,
+            onSelectFile = { file ->
+                showFilesSheet = false
+                onOpenFile(file.path, file.startLine, file.endLine)
+            },
+            onDismiss = { showFilesSheet = false }
+        )
+    }
+
+    if (fileViewerState !is FileViewerUiState.Closed) {
+        FileViewerSheet(
+            state = fileViewerState,
+            onLoadMore = onLoadMoreFile,
+            onOpenFile = { link -> onOpenFile(link, null, null) },
+            onOpenConversation = onOpenSubagent,
+            onDismiss = onCloseFileViewer
+        )
+    }
 }
 
 private fun buildTimelineItems(
@@ -751,6 +920,11 @@ private fun buildTimelineItems(
             "user" -> {
                 flushActivity(isLast = false)
                 result.add(ChatTimelineItem.SingleStep("step:${step.index}:user", step))
+            }
+
+            "subagent" -> {
+                flushActivity(isLast = false)
+                result.add(ChatTimelineItem.SingleStep("step:${step.index}:subagent", step))
             }
 
             "assistant" -> {
@@ -865,7 +1039,9 @@ private fun summarizeActivity(steps: List<NormalizedStep>): String {
 @Composable
 private fun WorkedActivityGroup(
     group: ChatTimelineItem.ActivityGroup,
-    expandedKeys: SnapshotStateMap<String, Boolean>
+    expandedKeys: SnapshotStateMap<String, Boolean>,
+    onOpenSubagent: (String) -> Unit,
+    onOpenFile: (path: String, startLine: Int?, endLine: Int?) -> Unit
 ) {
     // Keep user-toggled expansion stable even as new steps or subheadings arrive
     val expanded = expandedKeys[group.itemKey] ?: group.isLive
@@ -880,7 +1056,9 @@ private fun WorkedActivityGroup(
         StepCard(
             step = group.steps.first(),
             expandedKeys = expandedKeys,
-            parentGroupKey = null
+            parentGroupKey = null,
+            onOpenSubagent = onOpenSubagent,
+            onOpenFile = onOpenFile
         )
         return
     }
@@ -949,14 +1127,18 @@ private fun WorkedActivityGroup(
                                 StepCard(
                                     step = sub.step,
                                     expandedKeys = expandedKeys,
-                                    parentGroupKey = group.itemKey
+                                    parentGroupKey = group.itemKey,
+                                    onOpenSubagent = onOpenSubagent,
+                                    onOpenFile = onOpenFile
                                 )
                             }
                             is SubGroupItem.Batch -> key("batch:${sub.kind}:${sub.steps.first().index}") {
                                 ActivitySubBatch(
                                     batch = sub,
                                     groupKey = group.itemKey,
-                                    expandedKeys = expandedKeys
+                                    expandedKeys = expandedKeys,
+                                    onOpenSubagent = onOpenSubagent,
+                                    onOpenFile = onOpenFile
                                 )
                             }
                         }
@@ -971,7 +1153,9 @@ private fun WorkedActivityGroup(
 private fun ActivitySubBatch(
     batch: SubGroupItem.Batch,
     groupKey: String,
-    expandedKeys: SnapshotStateMap<String, Boolean>
+    expandedKeys: SnapshotStateMap<String, Boolean>,
+    onOpenSubagent: (String) -> Unit,
+    onOpenFile: (path: String, startLine: Int?, endLine: Int?) -> Unit
 ) {
     val label = when (batch.kind) {
         "command" -> "Executed ${batch.steps.size} commands"
@@ -1016,7 +1200,9 @@ private fun ActivitySubBatch(
                     StepCard(
                         step = step,
                         expandedKeys = expandedKeys,
-                        parentGroupKey = groupKey
+                        parentGroupKey = groupKey,
+                        onOpenSubagent = onOpenSubagent,
+                        onOpenFile = onOpenFile
                     )
                 }
             }
@@ -1209,7 +1395,9 @@ private fun StickyApprovalBar(
 private fun StepCard(
     step: NormalizedStep,
     expandedKeys: SnapshotStateMap<String, Boolean>,
-    parentGroupKey: String?
+    parentGroupKey: String?,
+    onOpenSubagent: (String) -> Unit,
+    onOpenFile: (path: String, startLine: Int?, endLine: Int?) -> Unit
 ) {
     val stepKey = "step:${step.index}"
     val isStepExpanded = expandedKeys[stepKey] ?: false
@@ -1290,7 +1478,11 @@ private fun StepCard(
                     .padding(vertical = 4.dp, horizontal = 4.dp)
             ) {
                 if (step.content.isNotBlank()) {
-                    MarkdownBody(text = step.content)
+                    MarkdownBody(
+                        text = step.content,
+                        onOpenFile = { href -> onOpenFile(href, null, null) },
+                        onOpenConversation = onOpenSubagent
+                    )
                 }
             }
         }
@@ -1313,7 +1505,9 @@ private fun StepCard(
             ) {
                 MarkdownBody(
                     text = thinkingText,
-                    baseColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    baseColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    onOpenFile = { href -> onOpenFile(href, null, null) },
+                    onOpenConversation = onOpenSubagent
                 )
             }
         }
@@ -1383,6 +1577,94 @@ private fun StepCard(
             }
         }
 
+        "subagent" -> {
+            val subId = step.subagentId
+            val subRole = step.subagentRole ?: step.title ?: "Subagent"
+            val subType = step.subagentType ?: "subagent"
+            val subStatus = step.subagentStatus ?: "idle"
+            val subSteps = step.subagentStepCount ?: 0
+
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (subStatus == "running") MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                    else MaterialTheme.colorScheme.outlineVariant
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(enabled = !subId.isNullOrBlank()) {
+                        if (!subId.isNullOrBlank()) onOpenSubagent(subId)
+                    }
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        StatusDot(status = subStatus)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = subRole,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = subType,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    if (step.content.isNotBlank()) {
+                        Text(
+                            text = step.content,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = buildString {
+                                append(if (subStatus == "running") "Running" else if (subStatus == "waiting_for_approval") "Waiting for approval" else "Completed")
+                                if (subSteps > 0) append(" • $subSteps steps")
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (!subId.isNullOrBlank()) {
+                            Text(
+                                text = "Follow →",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         "file_diff" -> {
             val diffText = (step.diff?.takeIf { it.isNotBlank() } ?: step.content).trim()
             val label = step.title?.takeIf { it.isNotBlank() } ?: step.filePath ?: "File edit"
@@ -1401,11 +1683,39 @@ private fun StepCard(
                 preview = pathPreview,
                 additions = step.diffAdditions,
                 deletions = step.diffDeletions,
-                hasContent = diffText.isNotBlank(),
+                hasContent = diffText.isNotBlank() || !step.filePath.isNullOrBlank(),
                 expanded = isStepExpanded,
                 onToggle = toggleStep
             ) {
-                DiffBlock(diffText = diffText)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!step.filePath.isNullOrBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = step.filePath,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { onOpenFile(step.filePath, step.startLine, step.endLine) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(26.dp)
+                            ) {
+                                Text("View file", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                    if (diffText.isNotBlank()) {
+                        DiffBlock(diffText = diffText)
+                    }
+                }
             }
         }
 
@@ -1423,17 +1733,28 @@ private fun StepCard(
                 },
                 title = label,
                 preview = step.content.takeIf { it.isNotBlank() },
-                hasContent = step.content.isNotBlank(),
+                hasContent = step.content.isNotBlank() || !step.filePath.isNullOrBlank(),
                 expanded = isStepExpanded,
                 onToggle = toggleStep
             ) {
-                SelectionContainer {
-                    Text(
-                        text = step.content,
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!step.filePath.isNullOrBlank()) {
+                        TextButton(
+                            onClick = { onOpenFile(step.filePath, step.startLine, step.endLine) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(26.dp)
+                        ) {
+                            Text("View file", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    SelectionContainer {
+                        Text(
+                            text = step.content,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }
@@ -2383,6 +2704,400 @@ private fun SlashCommandMenuPopup(
                     HorizontalDivider(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                     )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SubagentsSheet(
+    subagents: List<SubagentRunSummary>,
+    onSelectSubagent: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Text(
+                text = "Subagent Runs (${subagents.size})",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(10.dp))
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp)
+            ) {
+                items(subagents, key = { it.id }) { sub ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelectSubagent(sub.id) }
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                StatusDot(status = sub.status)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = sub.role,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = sub.typeName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            if (!sub.prompt.isNullOrBlank()) {
+                                Text(
+                                    text = sub.prompt,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = "${sub.status.replace('_', ' ').replaceFirstChar { it.uppercase() }} • ${sub.stepCount} steps",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReferencedFilesSheet(
+    files: List<ReferencedFile>,
+    onSelectFile: (ReferencedFile) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Text(
+                text = "Referenced Files (${files.size})",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(10.dp))
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 400.dp)
+            ) {
+                items(files, key = { it.path }) { file ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onSelectFile(file) }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Description,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = file.name.ifBlank { file.path.substringAfterLast('/') },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = file.path,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = file.kind.replaceFirstChar { it.uppercase() },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FileViewerSheet(
+    state: FileViewerUiState,
+    onLoadMore: (path: String, startLine: Int?, endLine: Int?) -> Unit,
+    onOpenFile: (String) -> Unit,
+    onOpenConversation: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var showRawMarkdown by remember(state) { mutableStateOf(false) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 260.dp, max = 640.dp)
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            when (state) {
+                is FileViewerUiState.Closed -> Unit
+
+                is FileViewerUiState.Loading -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = state.label,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "Close")
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = state.path,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                is FileViewerUiState.Error -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Could not open file",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "Close")
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = state.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = state.path,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                is FileViewerUiState.Loaded -> {
+                    val file = state.file
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = file.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = file.path,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (file.isMarkdown) {
+                            TextButton(onClick = { showRawMarkdown = !showRawMarkdown }) {
+                                Text(if (showRawMarkdown) "Rendered" else "Raw")
+                            }
+                        }
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "Close")
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(Modifier.height(8.dp))
+
+                    if (file.isImage && !file.imageDataUrl.isNullOrBlank()) {
+                        val bitmap = remember(file.imageDataUrl) {
+                            runCatching {
+                                val base64 = file.imageDataUrl.substringAfter("base64,", "")
+                                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                            }.getOrNull()
+                        }
+                        if (bitmap != null) {
+                            Image(
+                                bitmap = bitmap,
+                                contentDescription = file.name,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 460.dp)
+                            )
+                        } else {
+                            Text(
+                                text = "Unable to decode image preview.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else if (file.isMarkdown && !showRawMarkdown) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            MarkdownBody(
+                                text = file.content.orEmpty(),
+                                onOpenFile = onOpenFile,
+                                onOpenConversation = onOpenConversation
+                            )
+                        }
+                    } else {
+                        val lines = remember(file.content) { file.content.orEmpty().split("\n") }
+                        val vertScroll = rememberScrollState()
+                        val horizScroll = rememberScrollState()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
+                                .verticalScroll(vertScroll)
+                                .horizontalScroll(horizScroll)
+                                .padding(vertical = 8.dp)
+                        ) {
+                            SelectionContainer {
+                                Column {
+                                    lines.forEachIndexed { idx, lineText ->
+                                        val lineNum = file.startLine + idx
+                                        val isHighlighted = file.highlightStart != null &&
+                                            lineNum >= file.highlightStart &&
+                                            lineNum <= (file.highlightEnd ?: file.highlightStart)
+                                        Row(
+                                            modifier = Modifier
+                                                .background(
+                                                    if (isHighlighted) {
+                                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                                    } else {
+                                                        Color.Transparent
+                                                    }
+                                                )
+                                                .padding(horizontal = 10.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = lineNum.toString().padStart(4, ' '),
+                                                fontFamily = FontFamily.Monospace,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                                modifier = Modifier.width(38.dp)
+                                            )
+                                            Text(
+                                                text = lineText,
+                                                fontFamily = FontFamily.Monospace,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (file.truncated && file.endLine < file.totalLines) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Lines ${file.startLine}–${file.endLine} of ${file.totalLines}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                TextButton(onClick = { onLoadMore(file.path, file.endLine + 1, null) }) {
+                                    Text("Next lines →")
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -16,6 +16,7 @@ import com.agyremote.app.model.ContextCatalog
 import com.agyremote.app.model.ContextCatalogEntry
 import com.agyremote.app.model.ConversationSummary
 import com.agyremote.app.model.DraftAttachment
+import com.agyremote.app.model.FileContentResponse
 import com.agyremote.app.model.MediaAttachmentPayload
 import com.agyremote.app.model.ModelOption
 import com.agyremote.app.model.NormalizedTrajectory
@@ -37,6 +38,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
+sealed interface FileViewerUiState {
+    data object Closed : FileViewerUiState
+    data class Loading(val label: String, val path: String) : FileViewerUiState
+    data class Loaded(val file: FileContentResponse) : FileViewerUiState
+    data class Error(val path: String, val message: String) : FileViewerUiState
+}
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settings = SettingsStore(application)
     private val notifier = AgentNotifier(application)
@@ -46,8 +54,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pairing = MutableStateFlow(settings.getPairing())
     val pairing: StateFlow<PairingPayload?> = _pairing.asStateFlow()
 
+    private val _conversationStack = MutableStateFlow<List<String>>(emptyList())
     private val _selectedConversationId = MutableStateFlow<String?>(null)
     val selectedConversationId: StateFlow<String?> = _selectedConversationId.asStateFlow()
+
+    private val _parentConversationId = MutableStateFlow<String?>(null)
+    val parentConversationId: StateFlow<String?> = _parentConversationId.asStateFlow()
+
+    private val _fileViewerState = MutableStateFlow<FileViewerUiState>(FileViewerUiState.Closed)
+    val fileViewerState: StateFlow<FileViewerUiState> = _fileViewerState.asStateFlow()
 
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
@@ -234,7 +249,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectConversation(id: String?) {
         _actionError.value = null
         _selectedModelId.value = null
+        _fileViewerState.value = FileViewerUiState.Closed
+        val stack = if (id == null) emptyList() else listOf(id)
+        _conversationStack.value = stack
         _selectedConversationId.value = id
+        _parentConversationId.value = null
         bridge.watchConversation(id)
         if (id != null) {
             viewModelScope.launch {
@@ -247,6 +266,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { bridge.fetchSlashCommands(id) }
             }
         }
+    }
+
+    fun openSubagent(subagentId: String) {
+        if (subagentId.isBlank()) return
+        val current = _conversationStack.value
+        val nextStack = if (current.lastOrNull() == subagentId) current else current + subagentId
+        _conversationStack.value = nextStack
+        _actionError.value = null
+        _selectedModelId.value = null
+        _fileViewerState.value = FileViewerUiState.Closed
+        _selectedConversationId.value = subagentId
+        _parentConversationId.value = nextStack.getOrNull(nextStack.size - 2)
+        bridge.watchConversation(subagentId)
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            runCatching { bridge.fetchTrajectory(subagentId) }
+                .onFailure { _actionError.value = it.message }
+            _isRefreshing.value = false
+        }
+        viewModelScope.launch {
+            runCatching { bridge.fetchSlashCommands(subagentId) }
+        }
+    }
+
+    fun navigateBack() {
+        val current = _conversationStack.value
+        if (current.size > 1) {
+            val popped = current.dropLast(1)
+            val parentId = popped.last()
+            _conversationStack.value = popped
+            _actionError.value = null
+            _selectedModelId.value = null
+            _fileViewerState.value = FileViewerUiState.Closed
+            _selectedConversationId.value = parentId
+            _parentConversationId.value = popped.getOrNull(popped.size - 2)
+            bridge.watchConversation(parentId)
+            viewModelScope.launch {
+                _isRefreshing.value = true
+                runCatching { bridge.fetchTrajectory(parentId) }
+                    .onFailure { _actionError.value = it.message }
+                _isRefreshing.value = false
+            }
+        } else {
+            val trajParent = _selectedConversationId.value?.let { trajectories.value[it]?.parentConversationId }
+            if (!trajParent.isNullOrBlank()) {
+                selectConversation(trajParent)
+            } else {
+                selectConversation(null)
+            }
+        }
+    }
+
+    fun openReferencedFile(path: String, startLine: Int? = null, endLine: Int? = null, maxLines: Int? = null) {
+        val cleanLabel = path.substringBefore('#').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }
+        _fileViewerState.value = FileViewerUiState.Loading(label = cleanLabel, path = path)
+        viewModelScope.launch {
+            runCatching {
+                bridge.fetchFileContent(
+                    path = path,
+                    conversationId = _selectedConversationId.value,
+                    startLine = startLine,
+                    endLine = endLine,
+                    maxLines = maxLines
+                )
+            }.onSuccess { file ->
+                _fileViewerState.value = FileViewerUiState.Loaded(file)
+            }.onFailure { err ->
+                _fileViewerState.value = FileViewerUiState.Error(
+                    path = path,
+                    message = err.message ?: "Could not load file."
+                )
+            }
+        }
+    }
+
+    fun closeFileViewer() {
+        _fileViewerState.value = FileViewerUiState.Closed
     }
 
     fun clearError() {

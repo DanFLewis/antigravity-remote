@@ -31,8 +31,17 @@ function renderInline(raw) {
   text = text.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (full, label, href) => {
     const safe = sanitizeUrl(href);
     if (!safe) {
-      if (/^file:/i.test(String(href).trim())) {
-        return hold(`<span style="color:var(--accent);" title="${escapeHtml(href)}">${escapeHtml(label)}</span>`);
+      const trimmedHref = String(href).trim();
+      if (/^file:/i.test(trimmedHref)) {
+        return hold(
+          `<button type="button" class="md-inline-link" data-open-file="${escapeHtml(trimmedHref)}" title="${escapeHtml(trimmedHref)}">${escapeHtml(label)}</button>`
+        );
+      }
+      if (/^conversation:\/\//i.test(trimmedHref)) {
+        const convId = trimmedHref.replace(/^conversation:\/\//i, '').trim();
+        return hold(
+          `<button type="button" class="md-inline-link" data-open-chat="${escapeHtml(convId)}">${escapeHtml(label)}</button>`
+        );
       }
       return full;
     }

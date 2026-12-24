@@ -8,6 +8,7 @@ import com.agyremote.app.model.ContextCatalog
 import com.agyremote.app.model.ConversationSummary
 import com.agyremote.app.model.ConversationsResponse
 import com.agyremote.app.model.CreateConversationResponse
+import com.agyremote.app.model.FileContentResponse
 import com.agyremote.app.model.MediaAttachmentPayload
 import com.agyremote.app.model.ModelOption
 import com.agyremote.app.model.ModelsResponse
@@ -404,6 +405,33 @@ class BridgeClient(private val scope: CoroutineScope) {
         return json.decodeFromString<SlashCommandsResponse>(body).commands.also {
             _slashCommands.value = it
         }
+    }
+
+    suspend fun fetchFileContent(
+        path: String,
+        conversationId: String? = null,
+        startLine: Int? = null,
+        endLine: Int? = null,
+        maxLines: Int? = null
+    ): FileContentResponse {
+        val cfg = requirePairing()
+        val params = buildList {
+            add("path=${URLEncoder.encode(path, "UTF-8")}")
+            if (!conversationId.isNullOrBlank()) {
+                add("conversationId=${URLEncoder.encode(conversationId, "UTF-8")}")
+            }
+            if (startLine != null && startLine >= 1) {
+                add("startLine=$startLine")
+            }
+            if (endLine != null && endLine >= 1) {
+                add("endLine=$endLine")
+            }
+            if (maxLines != null && maxLines >= 1) {
+                add("maxLines=$maxLines")
+            }
+        }
+        val body = executeRequest(cfg.url, cfg.token, "GET", "/api/files/read?${params.joinToString("&")}")
+        return json.decodeFromString<FileContentResponse>(body)
     }
 
     suspend fun testConnection(candidate: PairingPayload): Result<BridgeStatus> = runCatching {

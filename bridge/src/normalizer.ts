@@ -6,8 +6,10 @@ import type {
   NormalizedTrajectory,
   PendingApproval,
   QueuedMessage,
+  ReferencedFile,
   SlashCommandInfo,
   SlashCommandOption,
+  SubagentRunSummary,
 } from './types.js';
 
 export function resolveCatalogModel(
@@ -531,7 +533,34 @@ export function normalizeStep(rawStep: unknown, index: number): NormalizedStep {
     };
   }
 
-  // 5. Generic tool call fallback (viewFile, grepSearch, webSearch, mcpTool, etc.)
+  // 5. Subagent launch step (invokeSubagent)
+  const invokeSub = asRecord(step.invokeSubagent);
+  if (invokeSub) {
+    const subSpecs = Array.isArray(invokeSub.subagents) ? invokeSub.subagents : [];
+    const subResults = Array.isArray(invokeSub.results) ? invokeSub.results : [];
+    const firstSpec = asRecord(subSpecs[0]);
+    const firstRes = asRecord(subResults[0]);
+    const subagentId = asString(firstRes?.conversationId);
+    const subagentRole = asString(firstSpec?.role);
+    const subagentType = asString(firstSpec?.typeName);
+    const subagentModel = asString(firstSpec?.modelOption);
+    const initialPrompt = asString(firstSpec?.initialPrompt) ?? '';
+    return {
+      index,
+      kind: 'subagent',
+      title: subagentRole ?? subagentType ?? 'Subagent',
+      content: initialPrompt,
+      subagentId,
+      subagentRole,
+      subagentType,
+      subagentModel,
+      status,
+      timestamp,
+      pendingApproval,
+    };
+  }
+
+  // 6. Generic tool call fallback (viewFile, grepSearch, webSearch, mcpTool, etc.)
   const stepType = asString(step.type) ?? '';
   const viewFile = asRecord(step.viewFile);
   if (viewFile) {
@@ -551,6 +580,9 @@ export function normalizeStep(rawStep: unknown, index: number): NormalizedStep {
       kind: 'tool_call',
       title: `Read ${shortName}`,
       content: `${cleanedPath}${range}`,
+      filePath: cleanedPath !== 'File' ? cleanedPath : undefined,
+      startLine,
+      endLine,
       status,
       timestamp,
       pendingApproval,
@@ -690,6 +722,150 @@ export function normalizeTrajectoryList(raw: Record<string, unknown>): Conversat
 }
 
 /**
+ * Extracts child subagent trajectory summaries from GetAllCascadeTrajectories.
+ */
+export function extractSubagentSummaries(raw: Record<string, unknown>): SubagentRunSummary[] {
+  const summariesMap = asRecord(raw.trajectorySummaries);
+  if (!summariesMap) return [];
+
+  const results: SubagentRunSummary[] = [];
+  for (const [id, entry] of Object.entries(summariesMap)) {
+    const rec = asRecord(entry) ?? {};
+    const trajMeta = asRecord(rec.trajectoryMetadata);
+    const parentId = asString(trajMeta?.parentConversationId);
+    const nestingDepth = typeof trajMeta?.nestingDepth === 'number' ? trajMeta.nestingDepth : 0;
+    if (!parentId && nestingDepth <= 0) continue;
+
+    const annotations = asRecord(rec.annotations);
+    const spec = asRecord(trajMeta?.subagentSpec);
+    const typeName = asString(spec?.typeName) ?? 'subagent';
+    const role =
+      asString(spec?.role) ??
+      asString(annotations?.title) ??
+      asString(rec.summary) ??
+      asString(rec.title) ??
+      typeName;
+    const statusStr = String(rec.status ?? '');
+    const hasPendingApproval =
+      statusStr.toUpperCase().includes('WAITING') ||
+      Boolean(rec.waitingForUser) ||
+      Boolean(rec.hasPendingInteraction);
+
+    results.push({
+      id,
+      parentId: parentId ?? '',
+      rootId: asString(trajMeta?.rootConversationId),
+      role,
+      typeName,
+      modelOption: asString(spec?.modelOption),
+      status: mapStatus(rec.status, hasPendingApproval),
+      stepCount: typeof rec.stepCount === 'number' ? rec.stepCount : 0,
+      updatedAt:
+        asString(rec.lastModifiedTime) ??
+        asString(rec.updatedAt) ??
+        asString(rec.createdTime),
+    });
+  }
+
+  return results.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
+}
+
+const FILE_KIND_PRIORITY: Record<ReferencedFile['kind'], number> = {
+  edited: 4,
+  artifact: 3,
+  read: 2,
+  linked: 1,
+};
+
+function parseFilePathAndLineFragment(rawHref: string): {
+  filePath: string;
+  startLine?: number;
+  endLine?: number;
+} | null {
+  const hashIdx = rawHref.indexOf('#');
+  const uriPart = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+  const fragment = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : '';
+  const cleaned = cleanFileUri(uriPart);
+  if (!cleaned) return null;
+
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+  const lineMatch = fragment.match(/^L(\d+)(?:-L?(\d+))?$/i);
+  if (lineMatch) {
+    startLine = Number(lineMatch[1]);
+    endLine = lineMatch[2] ? Number(lineMatch[2]) : startLine;
+  }
+  return { filePath: cleaned, startLine, endLine };
+}
+
+/**
+ * Collects unique referenced files across edits, reads, and assistant file:// markdown links.
+ */
+export function extractReferencedFiles(steps: NormalizedStep[]): ReferencedFile[] {
+  const byKey = new Map<string, ReferencedFile>();
+
+  const upsert = (entry: ReferencedFile) => {
+    const clean = entry.path.replace(/\\/g, '/').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { ...entry, path: clean, name: basename(clean) ?? clean });
+      return;
+    }
+    const upgradeKind = FILE_KIND_PRIORITY[entry.kind] > FILE_KIND_PRIORITY[existing.kind];
+    if (upgradeKind) {
+      byKey.set(key, {
+        path: clean,
+        name: basename(clean) ?? clean,
+        kind: entry.kind,
+        startLine: entry.startLine ?? existing.startLine,
+        endLine: entry.endLine ?? existing.endLine,
+      });
+    } else if (existing.startLine === undefined && entry.startLine !== undefined) {
+      existing.startLine = entry.startLine;
+      existing.endLine = entry.endLine;
+    }
+  };
+
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step.kind === 'file_diff' && step.filePath) {
+      upsert({
+        path: step.filePath,
+        name: basename(step.filePath) ?? step.filePath,
+        kind: 'edited',
+      });
+    } else if (step.kind === 'tool_call' && step.filePath) {
+      upsert({
+        path: step.filePath,
+        name: basename(step.filePath) ?? step.filePath,
+        kind: 'read',
+        startLine: step.startLine,
+        endLine: step.endLine,
+      });
+    } else if (step.kind === 'assistant' && step.content) {
+      const linkRegex = /\[[^\]\n]+\]\((file:\/\/[^)\s]+)\)/gi;
+      let match: RegExpExecArray | null;
+      while ((match = linkRegex.exec(step.content)) !== null) {
+        const parsed = parseFilePathAndLineFragment(match[1]);
+        if (!parsed) continue;
+        const isArtifact = parsed.filePath.toLowerCase().includes('/.gemini/antigravity/brain/');
+        upsert({
+          path: parsed.filePath,
+          name: basename(parsed.filePath) ?? parsed.filePath,
+          kind: isArtifact ? 'artifact' : 'linked',
+          startLine: parsed.startLine,
+          endLine: parsed.endLine,
+        });
+      }
+    }
+  }
+
+  return Array.from(byKey.values()).slice(0, 80);
+}
+
+/**
  * Normalizes GetCascadeTrajectory response into a full NormalizedTrajectory.
  */
 export function normalizeTrajectory(
@@ -702,6 +878,8 @@ export function normalizeTrajectory(
 
   const steps: NormalizedStep[] = [];
   const queuedMessages: QueuedMessage[] = [];
+  const inlineSubagents: SubagentRunSummary[] = [];
+  const seenSubIds = new Set<string>();
   let pendingApproval: PendingApproval | undefined;
 
   rawSteps.forEach((rawStep, idx) => {
@@ -709,6 +887,33 @@ export function normalizeTrajectory(
     if (normalized.pendingApproval) {
       pendingApproval = normalized.pendingApproval;
     }
+
+    const rawRec = asRecord(rawStep);
+    const invokeSub = asRecord(rawRec?.invokeSubagent);
+    if (invokeSub) {
+      const subSpecs = Array.isArray(invokeSub.subagents) ? invokeSub.subagents : [];
+      const subResults = Array.isArray(invokeSub.results) ? invokeSub.results : [];
+      const pairCount = Math.max(subSpecs.length, subResults.length);
+      for (let p = 0; p < pairCount; p++) {
+        const spec = asRecord(subSpecs[p]);
+        const res = asRecord(subResults[p]);
+        const subId = asString(res?.conversationId);
+        if (!subId || seenSubIds.has(subId)) continue;
+        seenSubIds.add(subId);
+        inlineSubagents.push({
+          id: subId,
+          parentId: cascadeId,
+          role: asString(spec?.role) ?? asString(spec?.typeName) ?? 'Subagent',
+          typeName: asString(spec?.typeName) ?? 'subagent',
+          prompt: asString(spec?.initialPrompt),
+          modelOption: asString(spec?.modelOption),
+          status: 'idle',
+          stepCount: 0,
+          updatedAt: normalized.timestamp,
+        });
+      }
+    }
+
     if (normalized.isQueued) {
       queuedMessages.push({
         stepIndex: idx,
@@ -814,6 +1019,13 @@ export function normalizeTrajectory(
       ? undefined
       : genModelLabel;
 
+  const trajMeta = asRecord(trajectory.metadata) ?? asRecord(trajectory.trajectoryMetadata) ?? asRecord(raw.trajectoryMetadata);
+  const subagentSpec = asRecord(trajMeta?.subagentSpec);
+  const parentConversationId = asString(trajMeta?.parentConversationId);
+  const subagentRole = asString(subagentSpec?.role);
+  const subagentType = asString(subagentSpec?.typeName);
+  const referencedFiles = extractReferencedFiles(steps);
+
   return {
     id: cascadeId,
     trajectoryId: asString(trajectory.trajectoryId) ?? asString(raw.trajectoryId),
@@ -821,12 +1033,17 @@ export function normalizeTrajectory(
       asString(trajectory.summary) ??
       asString(raw.summary) ??
       fallbackSummary?.title ??
-      `Chat ${cascadeId.slice(0, 8)}`,
+      (subagentRole ? `${subagentRole} (${subagentType ?? 'subagent'})` : `Chat ${cascadeId.slice(0, 8)}`),
     workspace: fallbackSummary?.workspace,
     activeModel,
     activeModelLabel,
     ...(planExecute ? { planExecute: true } : {}),
     ...(plannerHintModel ? { plannerHintModel } : {}),
+    ...(parentConversationId ? { parentConversationId } : {}),
+    ...(subagentRole ? { subagentRole } : {}),
+    ...(subagentType ? { subagentType } : {}),
+    ...(inlineSubagents.length > 0 ? { subagents: inlineSubagents.reverse() } : {}),
+    ...(referencedFiles.length > 0 ? { referencedFiles } : {}),
     status,
     updatedAt:
       asString(trajectory.lastModifiedTime) ??
