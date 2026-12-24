@@ -476,6 +476,14 @@ function detectReachableAddresses(): { preferred: string; tailscale?: string; la
   return { preferred, tailscale, lan };
 }
 
+function isDeprecatedRpcError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\bdeprecated\b/i.test(msg);
+}
+
+const DEPRECATED_QUEUE_DELETE_MESSAGE =
+  'This message is queued inside Antigravity Desktop, whose delete API is deprecated in this version. Remove or edit it on Desktop instead.';
+
 function corsHeaders(): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': '*',
@@ -1265,7 +1273,25 @@ const server = http.createServer(async (req, res) => {
         }
         const removed = state.removeQueuedMessage(cascadeId, stepIndex);
         if (!removed) {
-          await rpc.deleteQueuedUserInputStep(cascadeId, stepIndex);
+          if (stepIndex >= 1_000_000) {
+            const trajectory = await state.refreshTrajectory(cascadeId);
+            sendJson(res, 200, {
+              ok: true,
+              alreadyGone: true,
+              seq: state.getStatus().seq,
+              trajectory,
+            });
+            return;
+          }
+          try {
+            await rpc.deleteQueuedUserInputStep(cascadeId, stepIndex);
+          } catch (err) {
+            if (isDeprecatedRpcError(err)) {
+              sendJson(res, 409, { error: DEPRECATED_QUEUE_DELETE_MESSAGE });
+              return;
+            }
+            throw err;
+          }
         }
         const trajectory = await state.refreshTrajectory(cascadeId);
         sendJson(res, 200, { ok: true, seq: state.getStatus().seq, trajectory });
@@ -1333,7 +1359,39 @@ const server = http.createServer(async (req, res) => {
           }
         }
 
-        await rpc.deleteQueuedUserInputStep(cascadeId, stepIndex);
+        if (stepIndex >= 1_000_000) {
+          const textOverride = typeof body.text === 'string' ? body.text.trim() : '';
+          if (textOverride) {
+            const availableSlashCommands = await resolveAvailableSlashCommands(
+              rpc,
+              cascadeId,
+              textOverride
+            );
+            await rpc.sendUserCascadeMessage(cascadeId, textOverride, {
+              model,
+              deliveryStrategy: 'next_invocation',
+              availableSlashCommands,
+            });
+          }
+          const trajectory = await state.refreshTrajectory(cascadeId);
+          sendJson(res, 200, {
+            ok: true,
+            alreadyGone: true,
+            seq: state.getStatus().seq,
+            trajectory,
+          });
+          return;
+        }
+
+        try {
+          await rpc.deleteQueuedUserInputStep(cascadeId, stepIndex);
+        } catch (err) {
+          if (isDeprecatedRpcError(err)) {
+            sendJson(res, 409, { error: DEPRECATED_QUEUE_DELETE_MESSAGE });
+            return;
+          }
+          throw err;
+        }
         if (text) {
           const availableSlashCommands = await resolveAvailableSlashCommands(rpc, cascadeId, text);
           await rpc.sendUserCascadeMessage(cascadeId, text, {

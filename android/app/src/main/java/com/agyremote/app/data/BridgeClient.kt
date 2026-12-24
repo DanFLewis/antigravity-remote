@@ -608,7 +608,13 @@ class BridgeClient(private val scope: CoroutineScope) {
         httpClient.newCall(builder.build()).execute().use { response ->
             val responseBody = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code}: ${responseBody.ifBlank { response.message }}")
+                val parsedError = runCatching {
+                    json.decodeFromString<kotlinx.serialization.json.JsonObject>(responseBody)["error"]
+                        ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+                        ?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+                val detail = parsedError ?: responseBody.ifBlank { response.message }
+                throw IOException(detail)
             }
             responseBody
         }
