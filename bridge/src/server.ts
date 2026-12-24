@@ -16,6 +16,7 @@ import type {
   ContextAttachment,
   ContextCatalog,
   ContextCatalogEntry,
+  FileContentResponse,
   MediaAttachment,
   ModelOption,
   OrchestratorSettings,
@@ -29,6 +30,127 @@ import type {
   UsageCredits,
   UsageSummary,
 } from './types.js';
+
+function parseFileRequestPath(rawInput: string): {
+  localPath: string;
+  highlightStart?: number;
+  highlightEnd?: number;
+} {
+  const trimmed = rawInput.trim();
+  const hashIdx = trimmed.indexOf('#');
+  const mainPart = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const fragment = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
+  let highlightStart: number | undefined;
+  let highlightEnd: number | undefined;
+  const lineMatch = fragment.match(/^L(\d+)(?:-L?(\d+))?$/i);
+  if (lineMatch) {
+    highlightStart = Number(lineMatch[1]);
+    highlightEnd = lineMatch[2] ? Number(lineMatch[2]) : highlightStart;
+  }
+  const localPath = fileUriToLocalPath(mainPart) ?? path.normalize(mainPart);
+  return { localPath, highlightStart, highlightEnd };
+}
+
+function isSensitiveFilePath(realPath: string): boolean {
+  const norm = realPath.replace(/\\/g, '/').toLowerCase();
+  const base = path.posix.basename(norm);
+  if (
+    base === '.bridge-secret.json' ||
+    base === '.bridge-push.json' ||
+    base === '.bridge-orchestrator.json' ||
+    base === '.env' ||
+    base.startsWith('.env.') ||
+    base.endsWith('.keystore') ||
+    base.endsWith('.jks') ||
+    base.endsWith('.pem') ||
+    base.endsWith('.key') ||
+    base.endsWith('.p12') ||
+    base.startsWith('id_rsa') ||
+    base.startsWith('id_ed25519') ||
+    norm.endsWith('/.git/config')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function detectLanguageByExt(fileName: string): string {
+  const ext = path.extname(fileName).toLowerCase();
+  switch (ext) {
+    case '.ts':
+    case '.tsx':
+      return 'typescript';
+    case '.js':
+    case '.jsx':
+    case '.mjs':
+    case '.cjs':
+      return 'javascript';
+    case '.kt':
+    case '.kts':
+      return 'kotlin';
+    case '.java':
+      return 'java';
+    case '.py':
+      return 'python';
+    case '.json':
+      return 'json';
+    case '.md':
+    case '.markdown':
+      return 'markdown';
+    case '.css':
+      return 'css';
+    case '.html':
+    case '.htm':
+      return 'html';
+    case '.xml':
+      return 'xml';
+    case '.yml':
+    case '.yaml':
+      return 'yaml';
+    case '.sh':
+      return 'bash';
+    case '.ps1':
+      return 'powershell';
+    case '.sql':
+      return 'sql';
+    case '.cpp':
+    case '.cc':
+    case '.cxx':
+    case '.hpp':
+    case '.h':
+    case '.c':
+      return 'cpp';
+    case '.rs':
+      return 'rust';
+    case '.go':
+      return 'go';
+    case '.toml':
+      return 'toml';
+    case '.gradle':
+      return 'gradle';
+    default:
+      return 'text';
+  }
+}
+
+function getImageMimeByExt(fileName: string): string | null {
+  const ext = path.extname(fileName).toLowerCase();
+  switch (ext) {
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.webp':
+      return 'image/webp';
+    case '.gif':
+      return 'image/gif';
+    case '.svg':
+      return 'image/svg+xml';
+    default:
+      return null;
+  }
+}
 
 async function resolveAvailableSlashCommands(
   client: ConnectRpcClient,
@@ -841,6 +963,152 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // GET /api/files/read
+    if (req.method === 'GET' && url.pathname === '/api/files/read') {
+      const rawPath = url.searchParams.get('path')?.trim() ?? '';
+      if (!rawPath) {
+        sendJson(res, 400, { error: 'Query parameter "path" is required.' });
+        return;
+      }
+      const conversationId = url.searchParams.get('conversationId')?.trim() || undefined;
+      const startLineParam = Number(url.searchParams.get('startLine') ?? '');
+      const endLineParam = Number(url.searchParams.get('endLine') ?? '');
+      const maxLinesRaw = Number(url.searchParams.get('maxLines') ?? '400');
+      const maxLines = Math.max(1, Math.min(1000, Number.isFinite(maxLinesRaw) ? Math.floor(maxLinesRaw) : 400));
+
+      const parsed = parseFileRequestPath(rawPath);
+      const resolvedPath = path.resolve(parsed.localPath);
+      if (!fs.existsSync(resolvedPath)) {
+        sendJson(res, 404, { error: `File not found: ${path.basename(resolvedPath)}` });
+        return;
+      }
+
+      const realPath = fs.realpathSync(resolvedPath);
+      const stat = fs.statSync(realPath);
+      if (!stat.isFile()) {
+        sendJson(res, 400, { error: 'Requested path is not a regular file.' });
+        return;
+      }
+
+      const candidateRoots: string[] = [
+        process.cwd(),
+        path.join(os.homedir(), '.gemini', 'antigravity', 'brain'),
+        path.join(os.homedir(), '.gemini', 'config'),
+        path.join(os.homedir(), '.gemini', 'antigravity', 'builtin'),
+      ];
+      if (conversationId) {
+        const conv = state.getConversations(true).find((c) => c.id === conversationId);
+        const convWs = fileUriToLocalPath(conv?.workspace);
+        if (convWs) candidateRoots.push(convWs);
+      }
+      for (const wsUri of state.getAllWorkspaceRoots()) {
+        const local = fileUriToLocalPath(wsUri);
+        if (local) candidateRoots.push(local);
+      }
+
+      const normalizeForCheck = (p: string): string => {
+        const slashes = p.replace(/\\/g, '/').replace(/\/+$/, '');
+        return process.platform === 'win32' ? slashes.toLowerCase() : slashes;
+      };
+      const targetCheck = normalizeForCheck(realPath);
+      const isAllowed = candidateRoots.some((root) => {
+        try {
+          const rootReal = normalizeForCheck(fs.realpathSync(root));
+          return targetCheck === rootReal || targetCheck.startsWith(`${rootReal}/`);
+        } catch {
+          return false;
+        }
+      });
+
+      if (!isAllowed) {
+        sendJson(res, 403, {
+          error: 'Access denied: file is outside allowed Antigravity workspace/artifact directories.',
+        });
+        return;
+      }
+      if (isSensitiveFilePath(realPath)) {
+        sendJson(res, 403, {
+          error: 'Access denied: sensitive file cannot be viewed remotely.',
+        });
+        return;
+      }
+
+      const fileName = path.basename(realPath);
+      const imgMime = getImageMimeByExt(fileName);
+      if (imgMime) {
+        if (stat.size > 4 * 1024 * 1024) {
+          sendJson(res, 415, { error: 'Image exceeds 4 MB remote viewer limit.' });
+          return;
+        }
+        const buf = fs.readFileSync(realPath);
+        const payload: FileContentResponse = {
+          path: realPath.replace(/\\/g, '/'),
+          name: fileName,
+          language: 'image',
+          isMarkdown: false,
+          isImage: true,
+          imageDataUrl: `data:${imgMime};base64,${buf.toString('base64')}`,
+          totalLines: 0,
+          startLine: 0,
+          endLine: 0,
+          truncated: false,
+          sizeBytes: stat.size,
+        };
+        sendJson(res, 200, payload);
+        return;
+      }
+
+      if (stat.size > 2 * 1024 * 1024) {
+        sendJson(res, 415, { error: 'File exceeds 2 MB remote text viewer limit.' });
+        return;
+      }
+
+      const rawBuf = fs.readFileSync(realPath);
+      const sampleLen = Math.min(rawBuf.length, 4096);
+      for (let i = 0; i < sampleLen; i++) {
+        if (rawBuf[i] === 0) {
+          sendJson(res, 415, { error: 'Binary file cannot be displayed as text.' });
+          return;
+        }
+      }
+
+      const fullText = rawBuf.toString('utf8');
+      const allLines = fullText.replace(/\r\n/g, '\n').split('\n');
+      const totalLines = allLines.length;
+
+      let startLine = 1;
+      if (Number.isFinite(startLineParam) && startLineParam >= 1) {
+        startLine = Math.min(totalLines, Math.floor(startLineParam));
+      } else if (parsed.highlightStart !== undefined && parsed.highlightStart > maxLines) {
+        startLine = Math.max(1, Math.min(totalLines, parsed.highlightStart - 30));
+      }
+
+      let endLine = Math.min(totalLines, startLine + maxLines - 1);
+      if (Number.isFinite(endLineParam) && endLineParam >= startLine) {
+        endLine = Math.min(totalLines, Math.min(Math.floor(endLineParam), startLine + maxLines - 1));
+      }
+
+      const slice = allLines.slice(startLine - 1, endLine).join('\n');
+      const language = detectLanguageByExt(fileName);
+      const payload: FileContentResponse = {
+        path: realPath.replace(/\\/g, '/'),
+        name: fileName,
+        language,
+        isMarkdown: language === 'markdown',
+        isImage: false,
+        content: slice,
+        totalLines,
+        startLine,
+        endLine,
+        ...(parsed.highlightStart !== undefined ? { highlightStart: parsed.highlightStart } : {}),
+        ...(parsed.highlightEnd !== undefined ? { highlightEnd: parsed.highlightEnd } : {}),
+        truncated: endLine < totalLines || startLine > 1,
+        sizeBytes: stat.size,
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
     // GET /api/conversations
     if (req.method === 'GET' && url.pathname === '/api/conversations') {
       const includeArchived = url.searchParams.get('includeArchived') === 'true';
@@ -873,6 +1141,16 @@ const server = http.createServer(async (req, res) => {
         const trajectory = await state.refreshTrajectory(cascadeId);
         state.watchConversation(cascadeId, false);
         sendJson(res, 200, { seq: state.getStatus().seq, trajectory });
+        return;
+      }
+
+      if (req.method === 'GET' && action === 'subagents') {
+        const live = state.getSubagentsForParent(cascadeId);
+        const cached = state.getCachedTrajectory(cascadeId)?.subagents ?? [];
+        const map = new Map<string, (typeof cached)[number]>();
+        for (const s of cached) map.set(s.id, s);
+        for (const s of live) map.set(s.id, { ...s, prompt: map.get(s.id)?.prompt ?? s.prompt });
+        sendJson(res, 200, { subagents: Array.from(map.values()) });
         return;
       }
 

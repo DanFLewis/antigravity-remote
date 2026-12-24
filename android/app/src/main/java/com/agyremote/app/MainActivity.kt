@@ -59,6 +59,8 @@ class MainActivity : ComponentActivity() {
                 val isLoadingContext by viewModel.isLoadingContext.collectAsState()
                 val slashCommands by viewModel.slashCommands.collectAsState()
                 val draftAttachments by viewModel.draftAttachments.collectAsState()
+                val parentConversationId by viewModel.parentConversationId.collectAsState()
+                val fileViewerState by viewModel.fileViewerState.collectAsState()
 
                 val combinedError = actionError ?: connectionError
 
@@ -94,15 +96,24 @@ class MainActivity : ComponentActivity() {
                     )
                 } else {
                     val activeId = selectedId!!
+                    val activeTraj = trajectories[activeId]
                     val fallbackTitle = conversations.firstOrNull { it.id == activeId }?.title ?: "Desktop Chat"
+                    val effectiveParentId = parentConversationId ?: activeTraj?.parentConversationId
+                    val parentTitle = effectiveParentId?.let { pid ->
+                        trajectories[pid]?.title
+                            ?: conversations.firstOrNull { it.id == pid }?.title
+                            ?: "Parent Chat"
+                    }
 
                     BackHandler {
-                        viewModel.selectConversation(null)
+                        viewModel.navigateBack()
                     }
 
                     ChatScreen(
-                        trajectory = trajectories[activeId],
+                        trajectory = activeTraj,
                         fallbackTitle = fallbackTitle,
+                        parentConversationTitle = parentTitle,
+                        fileViewerState = fileViewerState,
                         models = models,
                         defaultModelId = defaultModel,
                         selectedModelId = selectedModelId,
@@ -115,9 +126,17 @@ class MainActivity : ComponentActivity() {
                         isRefreshing = isRefreshing,
                         isSending = isSending,
                         errorText = combinedError,
-                        onBack = { viewModel.selectConversation(null) },
+                        onBack = { viewModel.navigateBack() },
                         onRefresh = { viewModel.refreshNow() },
                         onRefreshSlashCommands = { viewModel.refreshSlashCommands(activeId) },
+                        onOpenSubagent = { subId -> viewModel.openSubagent(subId) },
+                        onOpenFile = { filePath, startLine, endLine ->
+                            viewModel.openReferencedFile(filePath, startLine, endLine)
+                        },
+                        onLoadMoreFile = { filePath, startLine, endLine ->
+                            viewModel.openReferencedFile(filePath, startLine, endLine)
+                        },
+                        onCloseFileViewer = { viewModel.closeFileViewer() },
                         onDismissError = { viewModel.clearError() },
                         onSelectModel = { modelId -> viewModel.selectModel(modelId) },
                         onUpdateOrchestratorSettings = { orchModel, execModel ->

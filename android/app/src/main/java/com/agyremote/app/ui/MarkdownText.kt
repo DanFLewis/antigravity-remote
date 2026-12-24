@@ -58,7 +58,9 @@ private sealed interface MdBlock {
 fun MarkdownBody(
     text: String,
     modifier: Modifier = Modifier,
-    baseColor: Color = MaterialTheme.colorScheme.onBackground
+    baseColor: Color = MaterialTheme.colorScheme.onBackground,
+    onOpenFile: ((String) -> Unit)? = null,
+    onOpenConversation: ((String) -> Unit)? = null
 ) {
     val blocks = remember(text) { parseMarkdownBlocks(text) }
     val codeBg = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
@@ -83,7 +85,7 @@ fun MarkdownBody(
                     }
                     SelectionContainer {
                         Text(
-                            text = parseInlineMarkdown(block.text, codeBg, codeFg, linkColor),
+                            text = parseInlineMarkdown(block.text, codeBg, codeFg, linkColor, onOpenFile, onOpenConversation),
                             style = style,
                             color = baseColor
                         )
@@ -93,7 +95,7 @@ fun MarkdownBody(
                 is MdBlock.Paragraph -> {
                     SelectionContainer {
                         Text(
-                            text = parseInlineMarkdown(block.text, codeBg, codeFg, linkColor),
+                            text = parseInlineMarkdown(block.text, codeBg, codeFg, linkColor, onOpenFile, onOpenConversation),
                             style = MaterialTheme.typography.bodyMedium,
                             color = baseColor
                         )
@@ -177,7 +179,9 @@ fun MarkdownBody(
                                         block.lines.joinToString("\n"),
                                         codeBg,
                                         codeFg,
-                                        linkColor
+                                        linkColor,
+                                        onOpenFile,
+                                        onOpenConversation
                                     ),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -207,7 +211,7 @@ fun MarkdownBody(
                                 )
                                 SelectionContainer(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = parseInlineMarkdown(item.text, codeBg, codeFg, linkColor),
+                                        text = parseInlineMarkdown(item.text, codeBg, codeFg, linkColor, onOpenFile, onOpenConversation),
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = baseColor
                                     )
@@ -236,7 +240,7 @@ fun MarkdownBody(
                                 ) {
                                     for (cell in cells) {
                                         Text(
-                                            text = parseInlineMarkdown(cell, codeBg, codeFg, linkColor),
+                                            text = parseInlineMarkdown(cell, codeBg, codeFg, linkColor, onOpenFile, onOpenConversation),
                                             style = MaterialTheme.typography.bodySmall,
                                             fontWeight = if (rowIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
                                             color = baseColor,
@@ -415,7 +419,9 @@ private fun parseInlineMarkdown(
     text: String,
     codeBg: Color,
     codeFg: Color,
-    linkColor: Color
+    linkColor: Color,
+    onOpenFile: ((String) -> Unit)? = null,
+    onOpenConversation: ((String) -> Unit)? = null
 ): AnnotatedString = buildAnnotatedString {
     var i = 0
     val n = text.length
@@ -469,6 +475,41 @@ private fun parseInlineMarkdown(
                     val url = text.substring(closeBracket + 2, closeParen).trim()
                     if (url.startsWith("http://") || url.startsWith("https://")) {
                         appendWebLink(url, label)
+                    } else if (url.startsWith("file://", ignoreCase = true) && onOpenFile != null) {
+                        val linkStyle = SpanStyle(
+                            color = linkColor,
+                            textDecoration = TextDecoration.Underline
+                        )
+                        withLink(
+                            LinkAnnotation.Clickable(
+                                tag = "file",
+                                styles = TextLinkStyles(style = linkStyle),
+                                linkInteractionListener = { onOpenFile(url) }
+                            )
+                        ) {
+                            pushStyle(linkStyle)
+                            append(label)
+                            pop()
+                        }
+                    } else if (url.startsWith("conversation://", ignoreCase = true) && onOpenConversation != null) {
+                        val convId = url.substringAfter("://").trim()
+                        val linkStyle = SpanStyle(
+                            color = linkColor,
+                            textDecoration = TextDecoration.Underline
+                        )
+                        withLink(
+                            LinkAnnotation.Clickable(
+                                tag = "conversation",
+                                styles = TextLinkStyles(style = linkStyle),
+                                linkInteractionListener = {
+                                    if (convId.isNotBlank()) onOpenConversation(convId)
+                                }
+                            )
+                        ) {
+                            pushStyle(linkStyle)
+                            append(label)
+                            pop()
+                        }
                     } else {
                         pushStyle(SpanStyle(color = linkColor))
                         append(label)
@@ -499,7 +540,7 @@ private fun parseInlineMarkdown(
             val end = text.indexOf("***", i + 3)
             if (end > i + 3) {
                 pushStyle(SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic))
-                append(parseInlineMarkdown(text.substring(i + 3, end), codeBg, codeFg, linkColor))
+                append(parseInlineMarkdown(text.substring(i + 3, end), codeBg, codeFg, linkColor, onOpenFile, onOpenConversation))
                 pop()
                 i = end + 3
                 continue
@@ -512,7 +553,7 @@ private fun parseInlineMarkdown(
             val end = text.indexOf(delim, i + 2)
             if (end > i + 2) {
                 pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
-                append(parseInlineMarkdown(text.substring(i + 2, end), codeBg, codeFg, linkColor))
+                append(parseInlineMarkdown(text.substring(i + 2, end), codeBg, codeFg, linkColor, onOpenFile, onOpenConversation))
                 pop()
                 i = end + 2
                 continue

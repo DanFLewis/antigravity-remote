@@ -53,9 +53,17 @@ data class NormalizedStep(
     val commandLine: String? = null,
     val commandOutput: String? = null,
     val filePath: String? = null,
+    val startLine: Int? = null,
+    val endLine: Int? = null,
     val diff: String? = null,
     val diffAdditions: Int? = null,
     val diffDeletions: Int? = null,
+    val subagentId: String? = null,
+    val subagentRole: String? = null,
+    val subagentType: String? = null,
+    val subagentModel: String? = null,
+    val subagentStatus: String? = null,
+    val subagentStepCount: Int? = null,
     val attachments: List<String> = emptyList(),
     val status: String? = null,
     val timestamp: String? = null,
@@ -87,6 +95,47 @@ data class ConversationSummary(
 )
 
 @Serializable
+data class SubagentRunSummary(
+    val id: String,
+    val parentId: String = "",
+    val rootId: String? = null,
+    val role: String = "Subagent",
+    val typeName: String = "subagent",
+    val prompt: String? = null,
+    val modelOption: String? = null,
+    val status: String = "idle",
+    val stepCount: Int = 0,
+    val updatedAt: String? = null
+)
+
+@Serializable
+data class ReferencedFile(
+    val path: String,
+    val name: String = "",
+    val kind: String = "linked",
+    val startLine: Int? = null,
+    val endLine: Int? = null
+)
+
+@Serializable
+data class FileContentResponse(
+    val path: String = "",
+    val name: String = "",
+    val language: String = "text",
+    val isMarkdown: Boolean = false,
+    val isImage: Boolean = false,
+    val content: String? = null,
+    val imageDataUrl: String? = null,
+    val totalLines: Int = 0,
+    val startLine: Int = 1,
+    val endLine: Int = 0,
+    val highlightStart: Int? = null,
+    val highlightEnd: Int? = null,
+    val truncated: Boolean = false,
+    val sizeBytes: Long = 0
+)
+
+@Serializable
 data class NormalizedTrajectory(
     val id: String,
     val trajectoryId: String? = null,
@@ -94,6 +143,11 @@ data class NormalizedTrajectory(
     val workspace: String? = null,
     val activeModel: String? = null,
     val activeModelLabel: String? = null,
+    val parentConversationId: String? = null,
+    val subagentRole: String? = null,
+    val subagentType: String? = null,
+    val subagents: List<SubagentRunSummary> = emptyList(),
+    val referencedFiles: List<ReferencedFile> = emptyList(),
     val status: String = "idle",
     val updatedAt: String? = null,
     val steps: List<NormalizedStep> = emptyList(),

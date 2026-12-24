@@ -61,6 +61,8 @@ const state = {
   slashCommands: [],
   slashMenuOpen: false,
   slashHighlightIdx: 0,
+  chatStack: [],
+  fileViewer: null, // { loading, error, data, rawMode, path }
 };
 
 let ws = null;
@@ -394,7 +396,12 @@ async function refreshSlashCommands(conversationId = state.activeChatId) {
   }
 }
 
-async function openChat(id) {
+async function openChat(id, stackMode = 'reset') {
+  if (stackMode === 'push' && state.activeChatId && state.activeChatId !== id) {
+    state.chatStack.push(state.activeChatId);
+  } else if (stackMode === 'reset') {
+    state.chatStack = [];
+  }
   state.activeChatId = id;
   state.trajectory = null;
   state.selectedModel = null;
@@ -410,6 +417,35 @@ async function openChat(id) {
   }
   void refreshSlashCommands(id);
   await refreshActiveChat(true);
+}
+
+async function openSubagent(subagentId) {
+  if (!subagentId) return;
+  await openChat(subagentId, 'push');
+}
+
+async function openFileViewer(filePath, startLine = null, endLine = null) {
+  if (!filePath) return;
+  state.modal = 'file_viewer';
+  state.fileViewer = { loading: true, error: null, data: null, rawMode: false, path: filePath };
+  renderModal();
+  try {
+    const params = new URLSearchParams({ path: filePath });
+    if (state.activeChatId) params.set('conversationId', state.activeChatId);
+    if (startLine && startLine >= 1) params.set('startLine', String(startLine));
+    if (endLine && endLine >= 1) params.set('endLine', String(endLine));
+    const data = await apiFetch(`/api/files/read?${params.toString()}`);
+    state.fileViewer = { loading: false, error: null, data, rawMode: false, path: data.path || filePath };
+  } catch (err) {
+    state.fileViewer = {
+      loading: false,
+      error: err instanceof Error ? err.message : 'Failed to load file',
+      data: null,
+      rawMode: false,
+      path: filePath,
+    };
+  }
+  renderModal();
 }
 
 async function refreshActiveChat(scrollBottom = false) {
@@ -991,7 +1027,7 @@ function groupSteps(steps) {
   };
 
   for (const step of steps || []) {
-    if (step.kind === 'user' || step.kind === 'assistant') {
+    if (step.kind === 'user' || step.kind === 'assistant' || step.kind === 'subagent') {
       flushTraces();
       items.push({ type: step.kind, step });
     } else {
@@ -1195,6 +1231,12 @@ function renderTraceItem(step) {
   if (!step.thinking && !step.commandLine && !step.diff && step.content) {
     detailHtml += `<div class="md" style="color:var(--text-muted);font-size:13px;">${renderMarkdown(step.content.slice(0, 6000))}</div>`;
   }
+  if (step.filePath) {
+    const lineFrag = step.startLine
+      ? `#L${step.startLine}${step.endLine && step.endLine !== step.startLine ? `-L${step.endLine}` : ''}`
+      : '';
+    detailHtml += `<div style="margin-top:6px;"><button type="button" class="secondary-btn" style="height:26px;font-size:11.5px;padding:0 9px;" data-open-file="${escapeHtml(step.filePath + lineFrag)}">View file</button></div>`;
+  }
 
   return `
     <div class="trace-item ${expanded ? 'expanded' : ''}">
@@ -1237,6 +1279,25 @@ function renderChatView() {
             }
             if (item.type === 'assistant') {
               return `<div class="msg-assistant md">${renderMarkdown(item.step.content || '')}</div>`;
+            }
+            if (item.type === 'subagent') {
+              const s = item.step;
+              const subStatus = s.subagentStatus || 'idle';
+              const subLabel = subStatus === 'running' ? 'Running' : subStatus === 'waiting_for_approval' ? 'Approval' : 'Completed';
+              return `
+                <button type="button" class="subagent-card ${subStatus === 'running' ? 'running' : ''}" data-open-subagent="${escapeHtml(s.subagentId || '')}" ${s.subagentId ? '' : 'disabled'}>
+                  <div class="subagent-card-head">
+                    <span class="status-dot ${escapeHtml(subStatus)}"></span>
+                    <span class="subagent-role">${escapeHtml(s.subagentRole || s.title || 'Subagent')}</span>
+                    <span class="badge">${escapeHtml(s.subagentType || 'subagent')}</span>
+                  </div>
+                  ${s.content ? `<div class="subagent-prompt">${escapeHtml(s.content.slice(0, 180))}</div>` : ''}
+                  <div class="subagent-card-foot">
+                    <span>${escapeHtml(subLabel)}${s.subagentStepCount ? ` • ${s.subagentStepCount} steps` : ''}</span>
+                    ${s.subagentId ? `<span class="subagent-follow">Follow →</span>` : ''}
+                  </div>
+                </button>
+              `;
             }
             const isOpen = state.openGroups.has(item.id);
             return `
@@ -1322,6 +1383,14 @@ function renderChatView() {
       state.pendingMedia.length > 0 ||
       state.pendingContext.length > 0);
 
+  const subagents = Array.isArray(traj?.subagents) ? traj.subagents : [];
+  const referencedFiles = Array.isArray(traj?.referencedFiles) ? traj.referencedFiles : [];
+  const runningSubCount = subagents.filter((s) => s.status === 'running' || s.status === 'waiting_for_approval').length;
+  const parentId = state.chatStack.length > 0 ? state.chatStack[state.chatStack.length - 1] : traj?.parentConversationId;
+  const parentTitle = parentId
+    ? state.conversations.find((c) => c.id === parentId)?.title || 'Parent Chat'
+    : null;
+
   return `
     <header class="topbar">
       <button type="button" class="icon-btn" id="btn-back" title="Back">${ICONS.back}</button>
@@ -1329,6 +1398,16 @@ function renderChatView() {
         <span class="status-dot ${escapeHtml(status)}"></span>
         <div class="topbar-title">${escapeHtml(title)}</div>
       </div>
+      ${
+        subagents.length > 0
+          ? `<button type="button" class="pill-btn ${runningSubCount > 0 ? 'accent' : ''}" data-open-modal="subagents" title="Subagents">${runningSubCount > 0 ? `<span class="status-dot running"></span>` : ICONS.spark}<span>${subagents.length}</span></button>`
+          : ''
+      }
+      ${
+        referencedFiles.length > 0
+          ? `<button type="button" class="pill-btn" data-open-modal="files" title="Referenced files"><span>Files (${referencedFiles.length})</span></button>`
+          : ''
+      }
       <button type="button" class="pill-btn" data-open-modal="permissions" title="Permission mode">
         ${ICONS.shield}<span>${escapeHtml(currentPresetLabel())}</span>
       </button>
@@ -1339,6 +1418,15 @@ function renderChatView() {
       }
       <button type="button" class="icon-btn" id="btn-refresh-chat" title="Refresh">${ICONS.refresh}</button>
     </header>
+
+    ${
+      parentTitle
+        ? `<div class="subagent-banner">
+             <span class="subagent-banner-title">Subagent${traj?.subagentRole ? ` • ${escapeHtml(traj.subagentRole)}` : ''}${traj?.subagentType ? ` (${escapeHtml(traj.subagentType)})` : ''}</span>
+             <button type="button" class="secondary-btn" id="btn-back-parent" style="height:24px;font-size:11.5px;padding:0 8px;">← ${escapeHtml(parentTitle)}</button>
+           </div>`
+        : ''
+    }
 
     ${
       state.showDisconnectBanner
@@ -1870,6 +1958,180 @@ function renderModal() {
     });
 
     bindModalBackdropClose();
+    return;
+  }
+
+  if (state.modal === 'subagents') {
+    const subs = Array.isArray(state.trajectory?.subagents) ? state.trajectory.subagents : [];
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-close-modal="1">
+        <div class="sheet" onclick="event.stopPropagation()">
+          <div class="sheet-head">
+            <h3>Subagent Runs (${subs.length})</h3>
+            <button type="button" class="icon-btn" data-close-modal="1">${ICONS.close}</button>
+          </div>
+          <div class="sheet-body">
+            ${subs
+              .map((s) => `
+                <button type="button" class="sheet-row" data-open-subagent="${escapeHtml(s.id)}">
+                  <div class="sheet-row-main">
+                    <div class="sheet-row-title" style="display:flex;align-items:center;gap:6px;">
+                      <span class="status-dot ${escapeHtml(s.status || 'idle')}"></span>
+                      <span>${escapeHtml(s.role || s.typeName)}</span>
+                      <span class="badge">${escapeHtml(s.typeName)}</span>
+                    </div>
+                    <div class="sheet-row-sub">${escapeHtml(s.status || 'idle')} • ${s.stepCount || 0} steps${s.prompt ? ` • ${escapeHtml(s.prompt.slice(0, 80))}` : ''}</div>
+                  </div>
+                </button>
+              `)
+              .join('')}
+          </div>
+        </div>
+      </div>
+    `;
+    modalRoot.querySelectorAll('[data-open-subagent]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = btn.getAttribute('data-open-subagent');
+        state.modal = null;
+        renderModal();
+        if (sid) void openSubagent(sid);
+      });
+    });
+    bindModalBackdropClose();
+    return;
+  }
+
+  if (state.modal === 'files') {
+    const files = Array.isArray(state.trajectory?.referencedFiles) ? state.trajectory.referencedFiles : [];
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-close-modal="1">
+        <div class="sheet" onclick="event.stopPropagation()">
+          <div class="sheet-head">
+            <h3>Referenced Files (${files.length})</h3>
+            <button type="button" class="icon-btn" data-close-modal="1">${ICONS.close}</button>
+          </div>
+          <div class="sheet-body">
+            ${files
+              .map((f) => {
+                const frag = f.startLine
+                  ? `#L${f.startLine}${f.endLine && f.endLine !== f.startLine ? `-L${f.endLine}` : ''}`
+                  : '';
+                return `
+                  <button type="button" class="sheet-row" data-open-file="${escapeHtml(f.path + frag)}">
+                    <div class="sheet-row-main">
+                      <div class="sheet-row-title" style="display:flex;align-items:center;gap:6px;">
+                        <span>${escapeHtml(f.name || f.path)}</span>
+                        <span class="badge">${escapeHtml(f.kind)}</span>
+                      </div>
+                      <div class="sheet-row-sub">${escapeHtml(f.path)}</div>
+                    </div>
+                  </button>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      </div>
+    `;
+    modalRoot.querySelectorAll('[data-open-file]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fp = btn.getAttribute('data-open-file');
+        if (fp) void openFileViewer(fp);
+      });
+    });
+    bindModalBackdropClose();
+    return;
+  }
+
+  if (state.modal === 'file_viewer') {
+    const fv = state.fileViewer;
+    const f = fv?.data;
+    let bodyHtml = '';
+    if (fv?.loading) {
+      bodyHtml = `<div class="empty-state">Loading ${escapeHtml(fv.path)}…</div>`;
+    } else if (fv?.error) {
+      bodyHtml = `<div class="banner error" style="border-radius:10px;">${escapeHtml(fv.error)}</div><div class="sheet-row-sub" style="margin-top:8px;">${escapeHtml(fv.path)}</div>`;
+    } else if (f?.isImage && f.imageDataUrl) {
+      bodyHtml = `<div style="text-align:center;"><img src="${escapeHtml(f.imageDataUrl)}" alt="${escapeHtml(f.name)}" style="max-width:100%;max-height:65vh;border-radius:8px;" /></div>`;
+    } else if (f?.isMarkdown && !fv.rawMode) {
+      bodyHtml = `<div class="md file-viewer-md">${renderMarkdown(f.content || '')}</div>`;
+    } else if (f) {
+      const lines = String(f.content || '').split('\n');
+      const codeHtml = lines
+        .map((line, i) => {
+          const ln = (f.startLine || 1) + i;
+          const hl =
+            f.highlightStart != null &&
+            ln >= f.highlightStart &&
+            ln <= (f.highlightEnd ?? f.highlightStart);
+          return `<div class="code-viewer-line ${hl ? 'hl' : ''}"><span class="code-ln">${ln}</span><span class="code-txt">${escapeHtml(line)}</span></div>`;
+        })
+        .join('');
+      const pagingHtml =
+        f.truncated && f.endLine < f.totalLines
+          ? `<div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px;">
+               <span style="font-size:11.5px;color:var(--text-muted);">Lines ${f.startLine}–${f.endLine} of ${f.totalLines}</span>
+               <button type="button" class="secondary-btn" id="btn-file-next" style="height:28px;font-size:12px;">Next lines →</button>
+             </div>`
+          : '';
+      bodyHtml = `<div class="code-viewer-wrap">${codeHtml}</div>${pagingHtml}`;
+    }
+
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" data-close-modal="1">
+        <div class="sheet file-viewer-sheet" onclick="event.stopPropagation()">
+          <div class="sheet-head">
+            <div style="min-width:0;flex:1;">
+              <h3 style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(f?.name || 'File Viewer')}</h3>
+              <div style="font-size:11px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(f?.path || fv?.path || '')}</div>
+            </div>
+            ${
+              f?.isMarkdown
+                ? `<button type="button" class="secondary-btn" id="btn-file-toggle-raw" style="height:28px;font-size:12px;margin-right:6px;">${fv.rawMode ? 'Rendered' : 'Raw'}</button>`
+                : ''
+            }
+            ${
+              f && !f.isImage
+                ? `<button type="button" class="secondary-btn" id="btn-file-copy" style="height:28px;font-size:12px;margin-right:6px;">Copy</button>`
+                : ''
+            }
+            <button type="button" class="icon-btn" data-close-modal="1">${ICONS.close}</button>
+          </div>
+          <div class="sheet-body">${bodyHtml}</div>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('btn-file-toggle-raw')?.addEventListener('click', () => {
+      if (state.fileViewer) {
+        state.fileViewer.rawMode = !state.fileViewer.rawMode;
+        renderModal();
+      }
+    });
+    document.getElementById('btn-file-copy')?.addEventListener('click', () => {
+      if (f?.content) {
+        navigator.clipboard?.writeText(f.content).then(() => showToast('Copied file contents'));
+      }
+    });
+    document.getElementById('btn-file-next')?.addEventListener('click', () => {
+      if (f) void openFileViewer(f.path, f.endLine + 1, null);
+    });
+    modalRoot.querySelectorAll('[data-open-file]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fp = btn.getAttribute('data-open-file');
+        if (fp) void openFileViewer(fp);
+      });
+    });
+    modalRoot.querySelectorAll('[data-open-chat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cid = btn.getAttribute('data-open-chat');
+        state.modal = null;
+        renderModal();
+        if (cid) void openSubagent(cid);
+      });
+    });
+    bindModalBackdropClose();
+    return;
   }
 }
 
@@ -1997,7 +2259,19 @@ function bindListEvents() {
 }
 
 function bindChatEvents() {
-  document.getElementById('btn-back')?.addEventListener('click', () => {
+  const handleChatBack = () => {
+    if (state.chatStack.length > 0) {
+      const parentId = state.chatStack.pop();
+      if (parentId) {
+        void openChat(parentId, 'preserve');
+        return;
+      }
+    }
+    const trajParent = state.trajectory?.parentConversationId;
+    if (trajParent) {
+      void openChat(trajParent, 'reset');
+      return;
+    }
     state.activeChatId = null;
     state.trajectory = null;
     state.selectedModel = null;
@@ -2008,6 +2282,30 @@ function bindChatEvents() {
     }
     render();
     void refreshConversations();
+  };
+
+  document.getElementById('btn-back')?.addEventListener('click', handleChatBack);
+  document.getElementById('btn-back-parent')?.addEventListener('click', handleChatBack);
+
+  appEl.querySelectorAll('[data-open-subagent]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const subId = btn.getAttribute('data-open-subagent');
+      if (subId) void openSubagent(subId);
+    });
+  });
+
+  appEl.querySelectorAll('[data-open-chat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cid = btn.getAttribute('data-open-chat');
+      if (cid) void openSubagent(cid);
+    });
+  });
+
+  appEl.querySelectorAll('[data-open-file]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const fp = btn.getAttribute('data-open-file');
+      if (fp) void openFileViewer(fp);
+    });
   });
 
   document.getElementById('btn-refresh-chat')?.addEventListener('click', () => {

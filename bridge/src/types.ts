@@ -7,6 +7,7 @@ export type StepKind =
   | 'tool_call'
   | 'command'
   | 'file_diff'
+  | 'subagent'
   | 'status'
   | 'unknown';
 
@@ -29,9 +30,17 @@ export interface NormalizedStep {
   commandLine?: string;
   commandOutput?: string;
   filePath?: string;
+  startLine?: number;
+  endLine?: number;
   diff?: string;
   diffAdditions?: number;
   diffDeletions?: number;
+  subagentId?: string;
+  subagentRole?: string;
+  subagentType?: string;
+  subagentModel?: string;
+  subagentStatus?: ConversationStatus;
+  subagentStepCount?: number;
   attachments?: string[];
   status?: string;
   timestamp?: string;
@@ -61,6 +70,44 @@ export interface ConversationSummary {
   lastMessagePreview?: string;
 }
 
+export interface SubagentRunSummary {
+  id: string;
+  parentId: string;
+  rootId?: string;
+  role: string;
+  typeName: string;
+  prompt?: string;
+  modelOption?: string;
+  status: ConversationStatus;
+  stepCount: number;
+  updatedAt?: string;
+}
+
+export interface ReferencedFile {
+  path: string;
+  name: string;
+  kind: 'edited' | 'read' | 'linked' | 'artifact';
+  startLine?: number;
+  endLine?: number;
+}
+
+export interface FileContentResponse {
+  path: string;
+  name: string;
+  language: string;
+  isMarkdown: boolean;
+  isImage: boolean;
+  content?: string;
+  imageDataUrl?: string;
+  totalLines: number;
+  startLine: number;
+  endLine: number;
+  highlightStart?: number;
+  highlightEnd?: number;
+  truncated: boolean;
+  sizeBytes: number;
+}
+
 export interface NormalizedTrajectory {
   id: string;
   trajectoryId?: string;
@@ -70,6 +117,11 @@ export interface NormalizedTrajectory {
   activeModelLabel?: string;
   planExecute?: boolean;
   plannerHintModel?: string;
+  parentConversationId?: string;
+  subagentRole?: string;
+  subagentType?: string;
+  subagents?: SubagentRunSummary[];
+  referencedFiles?: ReferencedFile[];
   status: ConversationStatus;
   updatedAt?: string;
   steps: NormalizedStep[];
