@@ -51,8 +51,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val bridge = BridgeClient(viewModelScope)
     private val updater = AppUpdater(application)
 
-    private val _pairing = MutableStateFlow(settings.getPairing())
+    private val _pairing = MutableStateFlow(settings.getActiveHost())
     val pairing: StateFlow<PairingPayload?> = _pairing.asStateFlow()
+
+    private val _savedHosts = MutableStateFlow(settings.getSavedHosts())
+    val savedHosts: StateFlow<List<PairingPayload>> = _savedHosts.asStateFlow()
+
+    private val _isAddingHost = MutableStateFlow(false)
+    val isAddingHost: StateFlow<Boolean> = _isAddingHost.asStateFlow()
 
     private val _conversationStack = MutableStateFlow<List<String>>(emptyList())
     private val _selectedConversationId = MutableStateFlow<String?>(null)
@@ -220,17 +226,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _updateState.value = UpdateUiState.Idle
     }
 
+    private fun resetActiveSessionUiState() {
+        _conversationStack.value = emptyList()
+        _selectedConversationId.value = null
+        _parentConversationId.value = null
+        _fileViewerState.value = FileViewerUiState.Closed
+        _selectedModelId.value = null
+        _contextCatalog.value = null
+        _draftAttachments.value = emptyList()
+        _actionError.value = null
+        _updateState.value = UpdateUiState.Idle
+        lastObservedServerModels.clear()
+    }
+
     suspend fun testAndSavePairing(candidate: PairingPayload): Result<BridgeStatus> {
         val normalized = candidate.copy(
             url = candidate.url.trim().trimEnd('/'),
             token = candidate.token.trim(),
-            hostName = candidate.hostName.ifBlank { "Windows Desktop" }
+            hostName = candidate.hostName.trim().ifBlank { "Desktop Bridge" }
         )
         val result = bridge.testConnection(normalized)
         result.onSuccess { status ->
             val saved = normalized.copy(hostName = status.hostName.ifBlank { normalized.hostName })
-            settings.savePairing(saved)
+            _savedHosts.value = settings.saveAndActivateHost(saved)
             _pairing.value = saved
+            _isAddingHost.value = false
+            resetActiveSessionUiState()
             bridge.configure(saved)
             bridge.resyncActiveState()
             checkForAppUpdate(syncFromGitHub = false, silent = true)
@@ -238,12 +259,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return result
     }
 
+    fun switchHost(host: PairingPayload) {
+        if (_pairing.value?.url.equals(host.url.trim().trimEnd('/'), ignoreCase = true)) {
+            _isAddingHost.value = false
+            return
+        }
+        val activated = settings.setActiveHost(host.url) ?: host
+        _pairing.value = activated
+        _isAddingHost.value = false
+        resetActiveSessionUiState()
+        bridge.configure(activated)
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            try {
+                bridge.resyncActiveState()
+            } finally {
+                _isRefreshing.value = false
+            }
+        }
+        checkForAppUpdate(syncFromGitHub = false, silent = true)
+    }
+
+    fun startAddHost() {
+        _actionError.value = null
+        _isAddingHost.value = true
+    }
+
+    fun cancelAddHost() {
+        _isAddingHost.value = false
+    }
+
+    fun removeHost(url: String) {
+        val normalizedTarget = url.trim().trimEnd('/')
+        val wasActive = _pairing.value?.url.equals(normalizedTarget, ignoreCase = true)
+        val (remaining, nextActive) = settings.removeHost(normalizedTarget)
+        _savedHosts.value = remaining
+        if (wasActive) {
+            resetActiveSessionUiState()
+            if (nextActive != null) {
+                _pairing.value = nextActive
+                bridge.configure(nextActive)
+                viewModelScope.launch {
+                    _isRefreshing.value = true
+                    try {
+                        bridge.resyncActiveState()
+                    } finally {
+                        _isRefreshing.value = false
+                    }
+                }
+                checkForAppUpdate(syncFromGitHub = false, silent = true)
+            } else {
+                bridge.disconnectSocket()
+                bridge.clearHostState()
+                _pairing.value = null
+                _isAddingHost.value = false
+            }
+        }
+    }
+
     fun unpair() {
-        bridge.disconnectSocket()
-        settings.clearPairing()
-        _selectedConversationId.value = null
-        _pairing.value = null
-        _updateState.value = UpdateUiState.Idle
+        val currentUrl = _pairing.value?.url ?: return
+        removeHost(currentUrl)
     }
 
     fun selectConversation(id: String?) {

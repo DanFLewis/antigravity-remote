@@ -476,12 +476,21 @@ function detectReachableAddresses(): { preferred: string; tailscale?: string; la
   return { preferred, tailscale, lan };
 }
 
+function corsHeaders(): Record<string, string> {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+  };
+}
+
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(payload),
     'Cache-Control': 'no-store',
+    ...corsHeaders(),
   });
   res.end(payload);
 }
@@ -564,6 +573,12 @@ function servePwaAsset(pathname: string, res: http.ServerResponse): boolean {
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, corsHeaders());
+    res.end();
+    return;
+  }
 
   // Static PWA shell assets (no conversation/sensitive data; all API/WS routes stay Bearer-protected)
   if ((req.method === 'GET' || req.method === 'HEAD') && servePwaAsset(url.pathname, res)) {
